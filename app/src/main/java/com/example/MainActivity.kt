@@ -56,7 +56,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.MainViewModel
-import com.example.ui.screens.AppsDashboardScreen
+import com.example.ui.screens.InvizibleStyleFirewallScreen
 import com.example.ui.screens.ProfilesScreen
 import com.example.ui.screens.TrafficMonitorScreen
 import com.example.ui.theme.NetSwitchTheme
@@ -199,19 +199,21 @@ fun NetSwitchRootScreen(
             modifier = Modifier.fillMaxSize(),
             contentWindowInsets = WindowInsets.safeDrawing,
             topBar = {
-                CenterAlignedTopAppBar(
-                    title = {
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.titleLarge,
-                        )
-                    },
-                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    ),
-                    windowInsets = WindowInsets.statusBars,
-                )
+                if (currentRoute != ROUTE_APPS) {
+                    CenterAlignedTopAppBar(
+                        title = {
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                        },
+                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background,
+                            titleContentColor = MaterialTheme.colorScheme.onBackground,
+                        ),
+                        windowInsets = WindowInsets.statusBars,
+                    )
+                }
             },
             bottomBar = {
                 if (!useNavRail) {
@@ -285,18 +287,21 @@ fun NetSwitchRootScreen(
                         startDestination = ROUTE_APPS,
                     ) {
                         composable(ROUTE_APPS) {
-                            AppsDashboardScreen(
+                            InvizibleStyleFirewallScreen(
                                 uiState = uiState,
                                 appsRepository = viewModel.appsRepository,
                                 onToggleShield = requestStartOrToggleVpn,
+                                onToggleWhitelistMode = viewModel::onToggleWhitelistMode,
+                                onToggleShowSystemApps = viewModel::onToggleShowSystemApps,
                                 onSearchQueryChanged = viewModel::onSearchQueryChanged,
-                                onFilterSelected = viewModel::onFilterSelected,
-                                onSortOrderSelected = viewModel::onSortOrderSelected,
+                                onToggleLan = viewModel::toggleLan,
+                                onToggleWifi = viewModel::toggleWifi,
+                                onToggleData = viewModel::toggleData,
+                                onToggleBypassVpn = viewModel::toggleBypassVpn,
                                 onSetAppMode = { item, mode ->
                                     viewModel.setAppNetworkMode(item.info, mode)
                                 },
                                 onLaunchApp = viewModel::launchTargetApp,
-                                onRefreshApps = viewModel::refreshInstalledApps,
                                 onDismissBanner = viewModel::clearBannerMessage,
                             )
                         }

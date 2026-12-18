@@ -171,4 +171,45 @@ class NetSwitchRoutingTest {
         assertEquals(443, parsed.dstPort)
         assertEquals(48, parsed.ihlBytes)
     }
+
+    @Test
+    fun lanAddressDetection_handlesIpv4AndIpv6PrivateRanges() {
+        assertTrue(IpPacketParser.isLanAddress(InetAddress.getByName("192.168.1.1").address))
+        assertTrue(IpPacketParser.isLanAddress(InetAddress.getByName("10.0.0.5").address))
+        assertTrue(IpPacketParser.isLanAddress(InetAddress.getByName("172.16.4.2").address))
+        assertTrue(IpPacketParser.isLanAddress(InetAddress.getByName("fd10:215:173::1").address))
+        assertTrue(IpPacketParser.isLanAddress(InetAddress.getByName("fe80::1").address))
+        assertTrue(!IpPacketParser.isLanAddress(InetAddress.getByName("1.1.1.1").address))
+        assertTrue(!IpPacketParser.isLanAddress(InetAddress.getByName("2606:4700:4700::1111").address))
+    }
+
+    @Test
+    fun vpnBypassAndLanOnly_computeExpectedDispositions() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.bypassed",
+                appName = "Bypassed",
+                mode = NetworkMode.BLOCKED.storageKey,
+                allowWifi = false,
+                allowData = false,
+                bypassVpn = true,
+            ),
+            AppRuleEntity(
+                packageName = "com.example.nolan",
+                appName = "No LAN",
+                mode = NetworkMode.AUTO.storageKey,
+                allowLan = false,
+                allowWifi = true,
+                allowData = true,
+                bypassVpn = false,
+            ),
+        )
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules,
+            DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+        )
+        assertEquals(1, captured.size)
+        assertEquals("com.example.nolan", captured.first().packageName)
+        assertEquals(CaptureDisposition.BLOCK_LAN_ONLY, captured.first().disposition)
+    }
 }

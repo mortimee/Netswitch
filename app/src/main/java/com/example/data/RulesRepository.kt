@@ -30,10 +30,31 @@ enum class RoutingPreset(
     ),
 }
 
+data class FirewallRuleFlags(
+    val allowLan: Boolean = true,
+    val allowWifi: Boolean = true,
+    val allowData: Boolean = true,
+    val bypassVpn: Boolean = false,
+) {
+    val effectiveMode: NetworkMode
+        get() = AppRuleEntity.computeMode(
+            allowWifi = allowWifi,
+            allowData = allowData,
+            bypassVpn = bypassVpn,
+        )
+
+    fun isDefaultAllowAll(): Boolean = allowLan && allowWifi && allowData && !bypassVpn
+}
+
 class RulesRepository(
     private val appRuleDao: AppRuleDao,
     private val trafficEventDao: TrafficEventDao,
 ) {
+    val ruleEntitiesByPackage: Flow<Map<String, AppRuleEntity>> =
+        appRuleDao.observeAllRules().map { list ->
+            list.associateBy { it.packageName }
+        }
+
     val rulesByPackage: Flow<Map<String, NetworkMode>> =
         appRuleDao.observeAllRules().map { list ->
             list.associate { it.packageName to it.networkMode }
@@ -42,12 +63,12 @@ class RulesRepository(
     val recentTrafficEvents: Flow<List<TrafficEventEntity>> =
         trafficEventDao.observeRecentEvents()
 
-    suspend fun setGroupMode(
+    suspend fun setGroupFlags(
         app: InstalledAppInfo,
-        mode: NetworkMode,
+        flags: FirewallRuleFlags,
     ) {
         val packages = app.allPackageNames
-        if (mode == NetworkMode.AUTO) {
+        if (flags.isDefaultAllowAll()) {
             if (packages.size == 1) {
                 appRuleDao.deleteRule(packages.first())
             } else {
@@ -55,29 +76,57 @@ class RulesRepository(
                     appRuleDao.deleteRules(chunk)
                 }
             }
-        } else {
-            val now = System.currentTimeMillis()
-            val entities = if (app.memberPackages.isNotEmpty()) {
-                app.memberPackages.map { member ->
-                    AppRuleEntity(
-                        packageName = member.packageName,
-                        appName = member.appName,
-                        mode = mode.storageKey,
-                        updatedAt = now,
-                    )
-                }
-            } else {
-                listOf(
-                    AppRuleEntity(
-                        packageName = app.packageName,
-                        appName = app.appName,
-                        mode = mode.storageKey,
-                        updatedAt = now,
-                    ),
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val computedMode = flags.effectiveMode
+        val entities = if (app.memberPackages.isNotEmpty()) {
+            app.memberPackages.map { member ->
+                AppRuleEntity(
+                    packageName = member.packageName,
+                    appName = member.appName,
+                    mode = computedMode.storageKey,
+                    updatedAt = now,
+                    uid = app.uid,
+                    allowLan = flags.allowLan,
+                    allowWifi = flags.allowWifi,
+                    allowData = flags.allowData,
+                    bypassVpn = flags.bypassVpn,
                 )
             }
-            appRuleDao.upsertRules(entities)
+        } else {
+            listOf(
+                AppRuleEntity(
+                    packageName = app.packageName,
+                    appName = app.appName,
+                    mode = computedMode.storageKey,
+                    updatedAt = now,
+                    uid = app.uid,
+                    allowLan = flags.allowLan,
+                    allowWifi = flags.allowWifi,
+                    allowData = flags.allowData,
+                    bypassVpn = flags.bypassVpn,
+                ),
+            )
         }
+        appRuleDao.upsertRules(entities)
+    }
+
+    suspend fun setGroupMode(
+        app: InstalledAppInfo,
+        mode: NetworkMode,
+    ) {
+        val (wifi, data, bypass) = AppRuleEntity.flagsForMode(mode)
+        setGroupFlags(
+            app = app,
+            flags = FirewallRuleFlags(
+                allowLan = mode != NetworkMode.BLOCKED,
+                allowWifi = wifi,
+                allowData = data,
+                bypassVpn = bypass,
+            ),
+        )
     }
 
     suspend fun applyPreset(
@@ -112,6 +161,8 @@ class RulesRepository(
 
             if (targetMode != null) {
                 matchedGroupCount++
+                val (wifi, data, bypass) = AppRuleEntity.flagsForMode(targetMode)
+                val lan = targetMode != NetworkMode.BLOCKED
                 if (app.memberPackages.isNotEmpty()) {
                     for (member in app.memberPackages) {
                         updatedRules.add(
@@ -120,6 +171,11 @@ class RulesRepository(
                                 appName = member.appName,
                                 mode = targetMode.storageKey,
                                 updatedAt = now,
+                                uid = app.uid,
+                                allowLan = lan,
+                                allowWifi = wifi,
+                                allowData = data,
+                                bypassVpn = bypass,
                             ),
                         )
                     }
@@ -130,6 +186,11 @@ class RulesRepository(
                             appName = app.appName,
                             mode = targetMode.storageKey,
                             updatedAt = now,
+                            uid = app.uid,
+                            allowLan = lan,
+                            allowWifi = wifi,
+                            allowData = data,
+                            bypassVpn = bypass,
                         ),
                     )
                 }

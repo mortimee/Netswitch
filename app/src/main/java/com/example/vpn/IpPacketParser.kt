@@ -293,6 +293,31 @@ object IpPacketParser {
         return if (ipString.contains(':')) "[$ipString]:$port" else "$ipString:$port"
     }
 
+    fun isLanAddress(ipBytes: ByteArray): Boolean {
+        return if (ipBytes.size == 4) {
+            val b0 = ipBytes[0].toInt() and 0xFF
+            val b1 = ipBytes[1].toInt() and 0xFF
+            when {
+                b0 == 10 -> true // 10.0.0.0/8
+                b0 == 172 && b1 in 16..31 -> true // 172.16.0.0/12
+                b0 == 192 && b1 == 168 -> true // 192.168.0.0/16
+                b0 == 169 && b1 == 254 -> true // 169.254.0.0/16 link-local
+                b0 == 127 -> true // loopback
+                else -> false
+            }
+        } else if (ipBytes.size == 16) {
+            val b0 = ipBytes[0].toInt() and 0xFF
+            val b1 = ipBytes[1].toInt() and 0xFF
+            when {
+                (b0 and 0xFE) == 0xFC -> true // fc00::/7 ULA
+                b0 == 0xFE && (b1 and 0xC0) == 0x80 -> true // fe80::/10 link-local
+                else -> false
+            }
+        } else {
+            false
+        }
+    }
+
     private fun writeIpv4Header(
         out: ByteArray,
         totalLength: Int,

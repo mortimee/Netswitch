@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">NetSwitch</string>
     <string name="tile_label">NetSwitch</string>
-    <string name="nav_apps">Apps</string>
+    <string name="nav_apps">Firewall</string>
     <string name="nav_profiles">Profiles</string>
     <string name="nav_monitor">Traffic Guard</string>
     <string name="vpn_notification_channel_name">NetSwitch Router</string>

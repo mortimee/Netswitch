@@ -27,6 +27,7 @@ enum class AppCategory(val label: String) {
     SAMSUNG("Samsung Apps"),
     BROWSER("Browsers"),
     SYSTEM("System Service"),
+    KERNEL("Kernel / Special"),
     UTILITY("Apps"),
 }
 
@@ -53,6 +54,7 @@ data class InstalledAppInfo(
     val rxBytes: Long,
     val txBytes: Long,
     val memberPackages: List<MemberPackageInfo> = emptyList(),
+    val isSpecialKernelEntry: Boolean = false,
 ) {
     val totalBytes: Long
         get() = rxBytes + txBytes
@@ -68,6 +70,40 @@ class InstalledAppsRepository(context: Context) {
     private val appContext = context.applicationContext
     private val pm: PackageManager = appContext.packageManager
     private val iconCache = ConcurrentHashMap<String, ImageBitmap>()
+
+    private data class SpecialKernelSpec(
+        val uid: Int,
+        val title: String,
+        val syntheticPackage: String,
+        val descriptionPackages: List<String>,
+    )
+
+    private val specialKernelSpecs = listOf(
+        SpecialKernelSpec(
+            uid = 0,
+            title = "Kernel / Root",
+            syntheticPackage = "kernel.root.system",
+            descriptionPackages = listOf("kernel", "root (Linux kernel / init)"),
+        ),
+        SpecialKernelSpec(
+            uid = 1021,
+            title = "GPS / Location",
+            syntheticPackage = "gps.location.system",
+            descriptionPackages = listOf("com.android.location.fused", "gnss.service"),
+        ),
+        SpecialKernelSpec(
+            uid = 1051,
+            title = "DNS Resolver",
+            syntheticPackage = "dns.resolver.system",
+            descriptionPackages = listOf("netd", "dnsresolver"),
+        ),
+        SpecialKernelSpec(
+            uid = 1052,
+            title = "Tethering / Hotspot",
+            syntheticPackage = "tethering.hotspot.system",
+            descriptionPackages = listOf("tethering", "dhcp / dnsmasq"),
+        ),
+    )
 
     suspend fun loadInstalledApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -123,16 +159,69 @@ class InstalledAppsRepository(context: Context) {
             membersByUid.getOrPut(uid) { mutableListOf() }.add(member)
         }
 
-        val groupedResult = ArrayList<InstalledAppInfo>(membersByUid.size)
+        val specialEntries = ArrayList<InstalledAppInfo>(specialKernelSpecs.size)
+        val specialUidSet = specialKernelSpecs.map { it.uid }.toSet()
+
+        // Prepend virtual Kernel / System UIDs (merging real packages if a UID like 1021 exists on-device)
+        for (spec in specialKernelSpecs) {
+            val realMembers = membersByUid.remove(spec.uid).orEmpty()
+            val mergedMembers = if (realMembers.isNotEmpty()) {
+                realMembers.sortedBy { it.appName.lowercase() }
+            } else {
+                spec.descriptionPackages.map { name ->
+                    MemberPackageInfo(
+                        packageName = name,
+                        appName = spec.title,
+                        versionName = "system",
+                        isSystemApp = true,
+                        isSamsungApp = false,
+                        hasLaunchIntent = false,
+                        isEnabled = true,
+                        hasInternetPermission = true,
+                    )
+                }
+            }
+            val rx = TrafficStats.getUidRxBytes(spec.uid).let {
+                if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
+            }
+            val tx = TrafficStats.getUidTxBytes(spec.uid).let {
+                if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
+            }
+            specialEntries.add(
+                InstalledAppInfo(
+                    packageName = realMembers.firstOrNull()?.packageName ?: spec.syntheticPackage,
+                    appName = if (realMembers.size > 1) "${spec.title} (${realMembers.size})" else spec.title,
+                    uid = spec.uid,
+                    versionName = "kernel",
+                    isSystemApp = true,
+                    isSamsungApp = realMembers.any { it.isSamsungApp },
+                    hasLaunchIntent = false,
+                    category = AppCategory.KERNEL,
+                    rxBytes = rx,
+                    txBytes = tx,
+                    memberPackages = mergedMembers,
+                    isSpecialKernelEntry = true,
+                ),
+            )
+        }
+
+        val groupedResult = ArrayList<InstalledAppInfo>(membersByUid.size + specialEntries.size)
+        groupedResult.addAll(specialEntries)
+
         for ((uid, rawMembers) in membersByUid) {
+            if (uid in specialUidSet) continue
             val sortedMembers = rawMembers.sortedWith(
                 compareBy<MemberPackageInfo> { !it.hasLaunchIntent }
                     .thenBy { it.packageName != "android" }
                     .thenBy { !it.isEnabled }
                     .thenBy { it.appName.lowercase() },
             )
-            val primary = pickPrimaryMember(uid, sortedMembers)
-            val groupName = resolveUidGroupDisplayName(uid, primary, sortedMembers.size)
+            val primary = pickPrimaryMember(sortedMembers)
+            val groupName = AppGroupLoader.resolveGroupTitle(
+                uid = uid,
+                count = sortedMembers.size,
+                fallbackLabel = primary.appName,
+            )
 
             val rx = TrafficStats.getUidRxBytes(uid).let {
                 if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
@@ -163,13 +252,15 @@ class InstalledAppsRepository(context: Context) {
                     rxBytes = rx,
                     txBytes = tx,
                     memberPackages = sortedMembers,
+                    isSpecialKernelEntry = false,
                 ),
             )
         }
 
         groupedResult.sortedWith(
-            compareBy<InstalledAppInfo> { !it.hasLaunchIntent }
-                .thenBy { it.uid }
+            compareBy<InstalledAppInfo> { !it.isSpecialKernelEntry }
+                .thenBy { if (it.isSpecialKernelEntry) it.uid else Int.MAX_VALUE }
+                .thenBy { it.isSystemApp }
                 .thenBy { it.appName.lowercase() },
         )
     }
@@ -187,24 +278,11 @@ class InstalledAppsRepository(context: Context) {
     }
 
     private fun pickPrimaryMember(
-        uid: Int,
         sortedMembers: List<MemberPackageInfo>,
     ): MemberPackageInfo {
         return sortedMembers.firstOrNull { it.packageName == "android" }
             ?: sortedMembers.firstOrNull { it.hasLaunchIntent }
             ?: sortedMembers.first()
-    }
-
-    private fun resolveUidGroupDisplayName(
-        uid: Int,
-        primary: MemberPackageInfo,
-        count: Int,
-    ): String {
-        return AppGroupLoader.resolveGroupTitle(
-            uid = uid,
-            count = count,
-            fallbackLabel = primary.appName,
-        )
     }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {

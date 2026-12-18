@@ -23,6 +23,12 @@ data class NetSwitchSemanticColors(
     val autoContainer: Color,
     val blockedAccent: Color,
     val blockedContainer: Color,
+    val allowGreen: Color,
+    val blockRed: Color,
+    val bypassOrange: Color,
+    val bypassInactive: Color,
+    val kernelBlue: Color,
+    val systemAmber: Color,
 )
 
 val LocalNetSwitchColors = staticCompositionLocalOf {
@@ -35,6 +41,12 @@ val LocalNetSwitchColors = staticCompositionLocalOf {
         autoContainer = AmberGoldContainerDark,
         blockedAccent = CoralCrimson,
         blockedContainer = CoralCrimsonContainerDark,
+        allowGreen = FirewallAllowGreen,
+        blockRed = FirewallBlockRed,
+        bypassOrange = FirewallBypassOrange,
+        bypassInactive = FirewallMutedGray,
+        kernelBlue = FirewallKernelBlue,
+        systemAmber = FirewallSystemAmber,
     )
 }
 
@@ -47,6 +59,12 @@ private val DarkSemanticColors = NetSwitchSemanticColors(
     autoContainer = AmberGoldContainerDark,
     blockedAccent = CoralCrimson,
     blockedContainer = CoralCrimsonContainerDark,
+    allowGreen = FirewallAllowGreen,
+    blockRed = FirewallBlockRed,
+    bypassOrange = FirewallBypassOrange,
+    bypassInactive = FirewallMutedGray,
+    kernelBlue = FirewallKernelBlue,
+    systemAmber = FirewallSystemAmber,
 )
 
 private val LightSemanticColors = NetSwitchSemanticColors(
@@ -58,6 +76,12 @@ private val LightSemanticColors = NetSwitchSemanticColors(
     autoContainer = AmberGoldContainerLight,
     blockedAccent = CoralCrimsonDeep,
     blockedContainer = CoralCrimsonContainerLight,
+    allowGreen = FirewallAllowGreenDark,
+    blockRed = FirewallBlockRedDark,
+    bypassOrange = FirewallBypassOrangeDark,
+    bypassInactive = Color(0xFF788294),
+    kernelBlue = FirewallKernelBlueDark,
+    systemAmber = FirewallSystemAmberDark,
 )
 
 private val DarkColorScheme = darkColorScheme(

@@ -199,10 +199,18 @@ private fun TelemetrySummaryCard(
 @Composable
 private fun TrafficEventRow(event: TrafficEventEntity) {
     val semantic = LocalNetSwitchColors.current
-    val isRoutedMobile = event.action == "ROUTED_MOBILE"
-    val accent = if (isRoutedMobile) semantic.mobileAccent else semantic.blockedAccent
+    val isRouted = event.action.startsWith("ROUTED_")
+    val accent = when (event.action) {
+        "ROUTED_MOBILE" -> semantic.mobileAccent
+        "ROUTED_LAN", "ROUTED_INTERNET" -> semantic.allowGreen
+        "BLOCKED_LAN" -> semantic.bypassOrange
+        else -> semantic.blockedAccent
+    }
     val badgeText = when (event.action) {
         "ROUTED_MOBILE" -> "MOBILE RADIO"
+        "ROUTED_LAN" -> "LAN ALLOWED"
+        "ROUTED_INTERNET" -> "INTERNET ALLOWED"
+        "BLOCKED_LAN" -> "LAN BLOCKED"
         "BLOCKED_MOBILE_LEAK" -> "MOBILE BLOCKED"
         "BLOCKED_WIFI_LEAK" -> "WI-FI BLOCKED"
         else -> "OFFLINE BLOCKED"
@@ -227,7 +235,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = if (isRoutedMobile) Icons.Default.SignalCellularAlt else Icons.Default.Block,
+                        imageVector = if (isRouted) Icons.Default.SignalCellularAlt else Icons.Default.Block,
                         contentDescription = badgeText,
                         tint = accent,
                         modifier = Modifier.size(18.dp),

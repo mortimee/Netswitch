@@ -116,18 +116,49 @@ class TunPacketForwarder(
             val parsed = IpPacketParser.parse(packetBuffer, readLen) ?: continue
             val target = resolveAppTarget(parsed) ?: continue
 
+            val isLan = IpPacketParser.isLanAddress(parsed.dstIpBytes)
             when (target.disposition) {
-                CaptureDisposition.BLOCK_OFFLINE,
-                CaptureDisposition.BLOCK_WRONG_NETWORK,
-                -> {
-                    handleBlockedPacket(parsed, target, tunOut)
+                CaptureDisposition.BLOCK_OFFLINE -> {
+                    if (isLan && target.allowLan) {
+                        forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
+                    } else {
+                        handleBlockedPacket(
+                            parsed,
+                            target,
+                            tunOut,
+                            actionOverride = if (isLan && !target.allowLan) "BLOCKED_LAN" else null,
+                        )
+                    }
+                }
+                CaptureDisposition.BLOCK_WRONG_NETWORK -> {
+                    if (isLan && target.allowLan) {
+                        forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
+                    } else {
+                        handleBlockedPacket(
+                            parsed,
+                            target,
+                            tunOut,
+                            actionOverride = if (isLan && !target.allowLan) "BLOCKED_LAN" else null,
+                        )
+                    }
+                }
+                CaptureDisposition.BLOCK_LAN_ONLY -> {
+                    if (isLan) {
+                        handleBlockedPacket(parsed, target, tunOut, actionOverride = "BLOCKED_LAN")
+                    } else {
+                        forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_INTERNET")
+                    }
                 }
                 CaptureDisposition.FORWARD_CELLULAR -> {
-                    val cellNet = cellularNetwork
-                    if (cellNet == null) {
-                        handleBlockedPacket(parsed, target, tunOut)
+                    if (isLan && !target.allowLan) {
+                        handleBlockedPacket(parsed, target, tunOut, actionOverride = "BLOCKED_LAN")
                     } else {
-                        forwardOverCellular(packetBuffer, parsed, target, cellNet, tunOut)
+                        val cellNet = cellularNetwork
+                        if (cellNet == null) {
+                            handleBlockedPacket(parsed, target, tunOut)
+                        } else {
+                            forwardOverNetwork(packetBuffer, parsed, target, cellNet, tunOut, "ROUTED_MOBILE")
+                        }
                     }
                 }
             }
@@ -138,13 +169,14 @@ class TunPacketForwarder(
         packet: IpPacketParser.ParsedIpPacket,
         target: CapturedAppTarget,
         tunOut: FileOutputStream,
+        actionOverride: String? = null,
     ) {
         VpnStatusManager.incrementBlockedPacket()
         if (packet.protocol == IpPacketParser.PROTO_TCP && (packet.tcpFlags and IpPacketParser.TCP_SYN) != 0) {
             val rst = IpPacketParser.buildTcpRstReply(packet)
             writeToTun(tunOut, rst)
         }
-        val action = when (target.mode) {
+        val action = actionOverride ?: when (target.mode) {
             NetworkMode.WIFI_ONLY -> "BLOCKED_MOBILE_LEAK"
             NetworkMode.MOBILE_ONLY -> "BLOCKED_WIFI_LEAK"
             NetworkMode.BLOCKED -> "BLOCKED_OFFLINE"
@@ -159,28 +191,31 @@ class TunPacketForwarder(
         )
     }
 
-    private fun forwardOverCellular(
+    private fun forwardOverNetwork(
         rawBuffer: ByteArray,
         packet: IpPacketParser.ParsedIpPacket,
         target: CapturedAppTarget,
-        cellularNetwork: Network,
+        network: Network?,
         tunOut: FileOutputStream,
+        eventAction: String,
     ) {
         val key = SessionKey(packet.version, packet.protocol, packet.srcPort, packet.dstIpString, packet.dstPort)
         if (packet.protocol == IpPacketParser.PROTO_UDP) {
             var session = udpSessions[key]
             if (session == null) {
-                session = createUdpSession(key, packet, target, cellularNetwork) ?: return
+                session = createUdpSession(key, packet, target, network) ?: return
             }
             session.lastActiveMs = System.currentTimeMillis()
             val payload = IpPacketParser.copyPayload(rawBuffer, packet)
             if (payload.isNotEmpty()) {
                 runCatching {
                     session.channel.write(ByteBuffer.wrap(payload))
-                    VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
+                    if (eventAction == "ROUTED_MOBILE") {
+                        VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
+                    }
                     emitThrottledEvent(
                         target = target,
-                        action = "ROUTED_MOBILE",
+                        action = eventAction,
                         protocol = formatProtocolLabel(packet),
                         destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
                         bytes = payload.size.toLong(),
@@ -188,7 +223,7 @@ class TunPacketForwarder(
                 }
             }
         } else if (packet.protocol == IpPacketParser.PROTO_TCP) {
-            handleTcpClientPacket(rawBuffer, packet, key, target, cellularNetwork, tunOut)
+            handleTcpClientPacket(rawBuffer, packet, key, target, network, tunOut)
         }
     }
 
@@ -196,13 +231,13 @@ class TunPacketForwarder(
         key: SessionKey,
         packet: IpPacketParser.ParsedIpPacket,
         target: CapturedAppTarget,
-        cellularNetwork: Network,
+        network: Network?,
     ): UdpSession? {
         return try {
             val channel = DatagramChannel.open()
             channel.configureBlocking(false)
             vpnService.protect(channel.socket())
-            cellularNetwork.bindSocket(channel.socket())
+            network?.bindSocket(channel.socket())
             channel.connect(InetSocketAddress(packet.dstAddress, packet.dstPort))
             val session = UdpSession(
                 key = key,
@@ -225,7 +260,7 @@ class TunPacketForwarder(
         packet: IpPacketParser.ParsedIpPacket,
         key: SessionKey,
         target: CapturedAppTarget,
-        cellularNetwork: Network,
+        network: Network?,
         tunOut: FileOutputStream,
     ) {
         if ((packet.tcpFlags and IpPacketParser.TCP_RST) != 0) {
@@ -240,7 +275,7 @@ class TunPacketForwarder(
                 val channel = SocketChannel.open()
                 channel.configureBlocking(false)
                 vpnService.protect(channel.socket())
-                cellularNetwork.bindSocket(channel.socket())
+                network?.bindSocket(channel.socket())
                 val connectedImmediately = channel.connect(InetSocketAddress(packet.dstAddress, packet.dstPort))
                 val initialSeq = (System.nanoTime() and 0x7FFFFFFFL)
                 val session = TcpSession(

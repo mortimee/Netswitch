@@ -115,7 +115,7 @@ class AppNetworkVpnService : VpnService() {
             append(netState.wifiConnected).append('|')
             append(netState.cellularNetworkHandle?.toString() ?: "none").append('|')
             capturedTargets.forEach {
-                append(it.packageName).append(':').append(it.disposition.name).append(';')
+                append(it.packageName).append(':').append(it.disposition.name).append(':').append(it.allowLan).append(';')
             }
         }
         if (signature == lastSignature && tunInterface != null) {
