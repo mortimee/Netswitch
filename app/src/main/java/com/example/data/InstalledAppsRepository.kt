@@ -90,8 +90,8 @@ class InstalledAppsRepository(context: Context) {
         val seenPackages = HashSet<String>(allPackages.size)
 
         for (pkgInfo in allPackages) {
-            val pkg = pkgInfo.packageName ?: continue
-            if (pkg == appContext.packageName) continue
+            val pkg = pkgInfo.packageName
+            if (pkg.isEmpty() || pkg == appContext.packageName) continue
             if (!seenPackages.add(pkg)) continue
 
             val appInfo = pkgInfo.applicationInfo ?: continue
@@ -190,10 +190,9 @@ class InstalledAppsRepository(context: Context) {
         uid: Int,
         sortedMembers: List<MemberPackageInfo>,
     ): MemberPackageInfo {
-        if (uid == Process.SYSTEM_UID) {
-            sortedMembers.firstOrNull { it.packageName == "android" }?.let { return it }
-        }
-        return sortedMembers.firstOrNull { it.hasLaunchIntent } ?: sortedMembers.first()
+        return sortedMembers.firstOrNull { it.packageName == "android" }
+            ?: sortedMembers.firstOrNull { it.hasLaunchIntent }
+            ?: sortedMembers.first()
     }
 
     private fun resolveUidGroupDisplayName(
@@ -201,16 +200,11 @@ class InstalledAppsRepository(context: Context) {
         primary: MemberPackageInfo,
         count: Int,
     ): String {
-        return when (uid) {
-            Process.SYSTEM_UID -> "Android System"
-            Process.PHONE_UID -> "Phone & Radio Services"
-            1002 -> "Bluetooth System"
-            1010 -> "Wi-Fi Subsystem"
-            1013 -> "Media Server"
-            1027 -> "NFC Service"
-            2000 -> "ADB / Shell"
-            else -> if (count > 1) "${primary.appName} (+${count - 1})" else primary.appName
-        }
+        return AppGroupLoader.resolveGroupTitle(
+            uid = uid,
+            count = count,
+            fallbackLabel = primary.appName,
+        )
     }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
