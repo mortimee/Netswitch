@@ -125,33 +125,22 @@ class AppNetworkVpnService : VpnService() {
 
         teardownTunnel()
 
-        val builder = Builder()
-            .setSession(getString(R.string.app_name))
-            .setMtu(1500)
-            .addAddress("10.215.173.1", 30)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
-            .allowBypass()
-
-        if (capturedTargets.isEmpty()) {
-            // Keep tunnel idle without intercepting any user apps by capturing only NetSwitch itself
-            runCatching { builder.addAllowedApplication(packageName) }
-        } else {
-            for (target in capturedTargets) {
-                try {
-                    packageManager.getPackageInfo(target.packageName, 0)
-                    builder.addAllowedApplication(target.packageName)
-                } catch (_: PackageManager.NameNotFoundException) {
-                }
-            }
+        val builder = createTunnelBuilder(capturedTargets, includeIpv6 = true)
+        var established = try {
+            builder.establish()
+        } catch (_: Exception) {
+            null
         }
 
-        val established = try {
-            builder.establish()
-        } catch (e: Exception) {
-            VpnStatusManager.updateServiceRunning(running = false, error = e.message)
-            null
+        // Fallback to IPv4-only if the device kernel refuses IPv6 routes
+        if (established == null) {
+            val ipv4Builder = createTunnelBuilder(capturedTargets, includeIpv6 = false)
+            established = try {
+                ipv4Builder.establish()
+            } catch (e: Exception) {
+                VpnStatusManager.updateServiceRunning(running = false, error = e.message)
+                null
+            }
         }
 
         if (established == null) {
@@ -180,6 +169,42 @@ class AppNetworkVpnService : VpnService() {
 
         val summary = buildNotificationSummary(rules, capturedTargets.size)
         updateNotification(summary)
+    }
+
+    private fun createTunnelBuilder(
+        capturedTargets: List<CapturedAppTarget>,
+        includeIpv6: Boolean,
+    ): Builder {
+        val builder = Builder()
+            .setSession(getString(R.string.app_name))
+            .setMtu(1500)
+            .addAddress("10.215.173.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("1.1.1.1")
+            .addDnsServer("8.8.8.8")
+            .allowBypass()
+
+        if (includeIpv6) {
+            builder
+                .addAddress("fd10:215:173::1", 126)
+                .addRoute("::", 0)
+                .addDnsServer("2606:4700:4700::1111")
+                .addDnsServer("2001:4860:4860::8888")
+        }
+
+        if (capturedTargets.isEmpty()) {
+            // Keep tunnel idle without intercepting any user apps by capturing only NetSwitch itself
+            runCatching { builder.addAllowedApplication(packageName) }
+        } else {
+            for (target in capturedTargets) {
+                try {
+                    packageManager.getPackageInfo(target.packageName, 0)
+                    builder.addAllowedApplication(target.packageName)
+                } catch (_: PackageManager.NameNotFoundException) {
+                }
+            }
+        }
+        return builder
     }
 
     private fun teardownTunnel() {

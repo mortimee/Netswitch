@@ -37,6 +37,7 @@ class TunPacketForwarder(
     private val lastLogTimestamps = ConcurrentHashMap<String, Long>()
 
     private data class SessionKey(
+        val ipVersion: Int,
         val protocol: Int,
         val srcPort: Int,
         val dstIp: String,
@@ -152,8 +153,8 @@ class TunPacketForwarder(
         emitThrottledEvent(
             target = target,
             action = action,
-            protocol = if (packet.protocol == IpPacketParser.PROTO_TCP) "TCP" else "UDP",
-            destination = "${packet.dstIpString}:${packet.dstPort}",
+            protocol = formatProtocolLabel(packet),
+            destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
             bytes = packet.totalLength.toLong(),
         )
     }
@@ -165,7 +166,7 @@ class TunPacketForwarder(
         cellularNetwork: Network,
         tunOut: FileOutputStream,
     ) {
-        val key = SessionKey(packet.protocol, packet.srcPort, packet.dstIpString, packet.dstPort)
+        val key = SessionKey(packet.version, packet.protocol, packet.srcPort, packet.dstIpString, packet.dstPort)
         if (packet.protocol == IpPacketParser.PROTO_UDP) {
             var session = udpSessions[key]
             if (session == null) {
@@ -180,8 +181,8 @@ class TunPacketForwarder(
                     emitThrottledEvent(
                         target = target,
                         action = "ROUTED_MOBILE",
-                        protocol = "UDP",
-                        destination = "${packet.dstIpString}:${packet.dstPort}",
+                        protocol = formatProtocolLabel(packet),
+                        destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
                         bytes = payload.size.toLong(),
                     )
                 }
@@ -307,8 +308,8 @@ class TunPacketForwarder(
                 emitThrottledEvent(
                     target = target,
                     action = "ROUTED_MOBILE",
-                    protocol = "TCP",
-                    destination = "${packet.dstIpString}:${packet.dstPort}",
+                    protocol = formatProtocolLabel(packet),
+                    destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
                     bytes = payload.size.toLong(),
                 )
             }.onFailure {
@@ -474,6 +475,11 @@ class TunPacketForwarder(
             }
         }
         return capturedTargets.first()
+    }
+
+    private fun formatProtocolLabel(packet: IpPacketParser.ParsedIpPacket): String {
+        val base = if (packet.protocol == IpPacketParser.PROTO_TCP) "TCP" else "UDP"
+        return if (packet.isIpv6) "${base}v6" else base
     }
 
     private fun emitThrottledEvent(

@@ -7,6 +7,12 @@ object IpPacketParser {
     const val PROTO_TCP = 6
     const val PROTO_UDP = 17
 
+    const val IPV6_HEADER_LEN = 40
+    private const val IPV6_EXT_HOP_BY_HOP = 0
+    private const val IPV6_EXT_ROUTING = 43
+    private const val IPV6_EXT_FRAGMENT = 44
+    private const val IPV6_EXT_DEST_OPTS = 60
+
     const val TCP_FIN = 0x01
     const val TCP_SYN = 0x02
     const val TCP_RST = 0x04
@@ -28,6 +34,9 @@ object IpPacketParser {
         val payloadOffset: Int,
         val payloadLength: Int,
     ) {
+        val isIpv6: Boolean
+            get() = version == 6
+
         val srcAddress: InetAddress
             get() = InetAddress.getByAddress(srcIpBytes)
 
@@ -35,34 +44,107 @@ object IpPacketParser {
             get() = InetAddress.getByAddress(dstIpBytes)
 
         val dstIpString: String
-            get() = "${dstIpBytes[0].toInt() and 0xFF}.${dstIpBytes[1].toInt() and 0xFF}.${dstIpBytes[2].toInt() and 0xFF}.${dstIpBytes[3].toInt() and 0xFF}"
+            get() = formatIpBytes(dstIpBytes)
     }
 
     fun parse(buffer: ByteArray, length: Int): ParsedIpPacket? {
-        if (length < 20) return null
+        if (length < 1) return null
         val version = (buffer[0].toInt() ushr 4) and 0x0F
-        if (version != 4) return null
+        return when (version) {
+            4 -> parseIpv4(buffer, length)
+            6 -> parseIpv6(buffer, length)
+            else -> null
+        }
+    }
 
+    private fun parseIpv4(buffer: ByteArray, length: Int): ParsedIpPacket? {
+        if (length < 20) return null
         val ihlBytes = (buffer[0].toInt() and 0x0F) * 4
         if (ihlBytes < 20 || length < ihlBytes) return null
 
-        val totalLength = ((buffer[2].toInt() and 0xFF) shl 8) or (buffer[3].toInt() and 0xFF)
+        val totalLength = readUShort(buffer, 2)
         if (totalLength < ihlBytes || totalLength > length) return null
 
         val protocol = buffer[9].toInt() and 0xFF
         val srcIp = buffer.copyOfRange(12, 16)
         val dstIp = buffer.copyOfRange(16, 20)
+        return parseTransport(
+            buffer = buffer,
+            version = 4,
+            headerBytes = ihlBytes,
+            totalLength = totalLength,
+            protocol = protocol,
+            srcIp = srcIp,
+            dstIp = dstIp,
+        )
+    }
 
+    private fun parseIpv6(buffer: ByteArray, length: Int): ParsedIpPacket? {
+        if (length < IPV6_HEADER_LEN) return null
+        val ipPayloadLen = readUShort(buffer, 4)
+        val totalLength = IPV6_HEADER_LEN + ipPayloadLen
+        if (totalLength > length) return null
+
+        var nextHeader = buffer[6].toInt() and 0xFF
+        val srcIp = buffer.copyOfRange(8, 24)
+        val dstIp = buffer.copyOfRange(24, 40)
+
+        var offset = IPV6_HEADER_LEN
+        var extCount = 0
+        while (extCount < 8) {
+            when (nextHeader) {
+                IPV6_EXT_HOP_BY_HOP, IPV6_EXT_ROUTING, IPV6_EXT_DEST_OPTS -> {
+                    if (offset + 2 > totalLength) return null
+                    val newNext = buffer[offset].toInt() and 0xFF
+                    val extLen = ((buffer[offset + 1].toInt() and 0xFF) + 1) * 8
+                    if (offset + extLen > totalLength) return null
+                    nextHeader = newNext
+                    offset += extLen
+                    extCount++
+                }
+                IPV6_EXT_FRAGMENT -> {
+                    if (offset + 8 > totalLength) return null
+                    // Non-initial fragment does not carry a transport header
+                    val fragOffset = readUShort(buffer, offset + 2) ushr 3
+                    if (fragOffset != 0) return null
+                    nextHeader = buffer[offset].toInt() and 0xFF
+                    offset += 8
+                    extCount++
+                }
+                else -> break
+            }
+        }
+
+        return parseTransport(
+            buffer = buffer,
+            version = 6,
+            headerBytes = offset,
+            totalLength = totalLength,
+            protocol = nextHeader,
+            srcIp = srcIp,
+            dstIp = dstIp,
+        )
+    }
+
+    private fun parseTransport(
+        buffer: ByteArray,
+        version: Int,
+        headerBytes: Int,
+        totalLength: Int,
+        protocol: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+    ): ParsedIpPacket? {
         return when (protocol) {
             PROTO_UDP -> {
-                if (totalLength < ihlBytes + 8) return null
-                val srcPort = readUShort(buffer, ihlBytes)
-                val dstPort = readUShort(buffer, ihlBytes + 2)
-                val payloadOffset = ihlBytes + 8
+                if (totalLength < headerBytes + 8) return null
+                val srcPort = readUShort(buffer, headerBytes)
+                val dstPort = readUShort(buffer, headerBytes + 2)
+                val payloadOffset = headerBytes + 8
                 val payloadLength = (totalLength - payloadOffset).coerceAtLeast(0)
                 ParsedIpPacket(
                     version = version,
-                    ihlBytes = ihlBytes,
+                    ihlBytes = headerBytes,
                     totalLength = totalLength,
                     protocol = protocol,
                     srcIpBytes = srcIp,
@@ -77,19 +159,19 @@ object IpPacketParser {
                 )
             }
             PROTO_TCP -> {
-                if (totalLength < ihlBytes + 20) return null
-                val srcPort = readUShort(buffer, ihlBytes)
-                val dstPort = readUShort(buffer, ihlBytes + 2)
-                val tcpSeq = readUInt(buffer, ihlBytes + 4)
-                val tcpAck = readUInt(buffer, ihlBytes + 8)
-                val dataOffsetBytes = ((buffer[ihlBytes + 12].toInt() ushr 4) and 0x0F) * 4
-                if (dataOffsetBytes < 20 || totalLength < ihlBytes + dataOffsetBytes) return null
-                val tcpFlags = buffer[ihlBytes + 13].toInt() and 0x3F
-                val payloadOffset = ihlBytes + dataOffsetBytes
+                if (totalLength < headerBytes + 20) return null
+                val srcPort = readUShort(buffer, headerBytes)
+                val dstPort = readUShort(buffer, headerBytes + 2)
+                val tcpSeq = readUInt(buffer, headerBytes + 4)
+                val tcpAck = readUInt(buffer, headerBytes + 8)
+                val dataOffsetBytes = ((buffer[headerBytes + 12].toInt() ushr 4) and 0x0F) * 4
+                if (dataOffsetBytes < 20 || totalLength < headerBytes + dataOffsetBytes) return null
+                val tcpFlags = buffer[headerBytes + 13].toInt() and 0x3F
+                val payloadOffset = headerBytes + dataOffsetBytes
                 val payloadLength = (totalLength - payloadOffset).coerceAtLeast(0)
                 ParsedIpPacket(
                     version = version,
-                    ihlBytes = ihlBytes,
+                    ihlBytes = headerBytes,
                     totalLength = totalLength,
                     protocol = protocol,
                     srcIpBytes = srcIp,
@@ -115,20 +197,27 @@ object IpPacketParser {
         payload: ByteArray,
         payloadLength: Int,
     ): ByteArray {
-        val totalLength = 20 + 8 + payloadLength
-        val out = ByteArray(totalLength)
-        writeIpv4Header(out, totalLength, PROTO_UDP, srcIp, dstIp)
-
+        val isIpv6 = srcIp.size == 16 && dstIp.size == 16
+        val ipHeaderLen = if (isIpv6) IPV6_HEADER_LEN else 20
         val udpLen = 8 + payloadLength
-        writeUShort(out, 20, srcPort)
-        writeUShort(out, 22, dstPort)
-        writeUShort(out, 24, udpLen)
-        writeUShort(out, 26, 0)
-        if (payloadLength > 0) {
-            System.arraycopy(payload, 0, out, 28, payloadLength)
+        val totalLength = ipHeaderLen + udpLen
+        val out = ByteArray(totalLength)
+
+        if (isIpv6) {
+            writeIpv6Header(out, udpLen, PROTO_UDP, srcIp, dstIp)
+        } else {
+            writeIpv4Header(out, totalLength, PROTO_UDP, srcIp, dstIp)
         }
-        val udpChecksum = computeTransportChecksum(srcIp, dstIp, PROTO_UDP, out, 20, udpLen)
-        writeUShort(out, 26, if (udpChecksum == 0) 0xFFFF else udpChecksum)
+
+        writeUShort(out, ipHeaderLen, srcPort)
+        writeUShort(out, ipHeaderLen + 2, dstPort)
+        writeUShort(out, ipHeaderLen + 4, udpLen)
+        writeUShort(out, ipHeaderLen + 6, 0)
+        if (payloadLength > 0) {
+            System.arraycopy(payload, 0, out, ipHeaderLen + 8, payloadLength)
+        }
+        val udpChecksum = computeTransportChecksum(srcIp, dstIp, PROTO_UDP, out, ipHeaderLen, udpLen)
+        writeUShort(out, ipHeaderLen + 6, if (udpChecksum == 0) 0xFFFF else udpChecksum)
         return out
     }
 
@@ -144,25 +233,32 @@ object IpPacketParser {
         payload: ByteArray? = null,
         payloadLength: Int = 0,
     ): ByteArray {
-        val totalLength = 20 + 20 + payloadLength
-        val out = ByteArray(totalLength)
-        writeIpv4Header(out, totalLength, PROTO_TCP, srcIp, dstIp)
-
-        writeUShort(out, 20, srcPort)
-        writeUShort(out, 22, dstPort)
-        writeUInt(out, 24, seqNum)
-        writeUInt(out, 28, ackNum)
-        out[32] = (5 shl 4).toByte() // 20-byte TCP header
-        out[33] = (flags and 0x3F).toByte()
-        writeUShort(out, 34, windowSize)
-        writeUShort(out, 36, 0) // checksum placeholder
-        writeUShort(out, 38, 0) // urgent pointer
-        if (payload != null && payloadLength > 0) {
-            System.arraycopy(payload, 0, out, 40, payloadLength)
-        }
+        val isIpv6 = srcIp.size == 16 && dstIp.size == 16
+        val ipHeaderLen = if (isIpv6) IPV6_HEADER_LEN else 20
         val tcpLen = 20 + payloadLength
-        val tcpChecksum = computeTransportChecksum(srcIp, dstIp, PROTO_TCP, out, 20, tcpLen)
-        writeUShort(out, 36, tcpChecksum)
+        val totalLength = ipHeaderLen + tcpLen
+        val out = ByteArray(totalLength)
+
+        if (isIpv6) {
+            writeIpv6Header(out, tcpLen, PROTO_TCP, srcIp, dstIp)
+        } else {
+            writeIpv4Header(out, totalLength, PROTO_TCP, srcIp, dstIp)
+        }
+
+        writeUShort(out, ipHeaderLen, srcPort)
+        writeUShort(out, ipHeaderLen + 2, dstPort)
+        writeUInt(out, ipHeaderLen + 4, seqNum)
+        writeUInt(out, ipHeaderLen + 8, ackNum)
+        out[ipHeaderLen + 12] = (5 shl 4).toByte() // 20-byte TCP header
+        out[ipHeaderLen + 13] = (flags and 0x3F).toByte()
+        writeUShort(out, ipHeaderLen + 14, windowSize)
+        writeUShort(out, ipHeaderLen + 16, 0) // checksum placeholder
+        writeUShort(out, ipHeaderLen + 18, 0) // urgent pointer
+        if (payload != null && payloadLength > 0) {
+            System.arraycopy(payload, 0, out, ipHeaderLen + 20, payloadLength)
+        }
+        val tcpChecksum = computeTransportChecksum(srcIp, dstIp, PROTO_TCP, out, ipHeaderLen, tcpLen)
+        writeUShort(out, ipHeaderLen + 16, tcpChecksum)
         return out
     }
 
@@ -180,6 +276,21 @@ object IpPacketParser {
             flags = flags,
             windowSize = 0,
         )
+    }
+
+    fun formatIpBytes(ipBytes: ByteArray): String {
+        return if (ipBytes.size == 4) {
+            "${ipBytes[0].toInt() and 0xFF}.${ipBytes[1].toInt() and 0xFF}.${ipBytes[2].toInt() and 0xFF}.${ipBytes[3].toInt() and 0xFF}"
+        } else {
+            runCatching { InetAddress.getByAddress(ipBytes).hostAddress }
+                .getOrNull()
+                ?.substringBefore('%')
+                ?: ipBytes.joinToString(":") { "%02x".format(it.toInt() and 0xFF) }
+        }
+    }
+
+    fun formatEndpoint(ipString: String, port: Int): String {
+        return if (ipString.contains(':')) "[$ipString]:$port" else "$ipString:$port"
     }
 
     private fun writeIpv4Header(
@@ -203,6 +314,24 @@ object IpPacketParser {
         writeUShort(out, 10, ipChecksum)
     }
 
+    private fun writeIpv6Header(
+        out: ByteArray,
+        payloadLength: Int,
+        nextHeader: Int,
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+    ) {
+        out[0] = 0x60.toByte() // IPv6, Traffic Class = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 0 // Flow Label = 0
+        writeUShort(out, 4, payloadLength)
+        out[6] = nextHeader.toByte()
+        out[7] = 64.toByte() // Hop Limit = 64
+        System.arraycopy(srcIp, 0, out, 8, 16)
+        System.arraycopy(dstIp, 0, out, 24, 16)
+    }
+
     private fun computeTransportChecksum(
         srcIp: ByteArray,
         dstIp: ByteArray,
@@ -212,12 +341,21 @@ object IpPacketParser {
         transportLength: Int,
     ): Int {
         var sum = 0L
-        sum += ((srcIp[0].toInt() and 0xFF) shl 8) or (srcIp[1].toInt() and 0xFF)
-        sum += ((srcIp[2].toInt() and 0xFF) shl 8) or (srcIp[3].toInt() and 0xFF)
-        sum += ((dstIp[0].toInt() and 0xFF) shl 8) or (dstIp[1].toInt() and 0xFF)
-        sum += ((dstIp[2].toInt() and 0xFF) shl 8) or (dstIp[3].toInt() and 0xFF)
+        // Works identically for IPv4 (4-byte) and IPv6 (16-byte) pseudo-headers
+        var addrIdx = 0
+        while (addrIdx + 1 < srcIp.size) {
+            sum += (((srcIp[addrIdx].toInt() and 0xFF) shl 8) or (srcIp[addrIdx + 1].toInt() and 0xFF)).toLong()
+            addrIdx += 2
+        }
+        addrIdx = 0
+        while (addrIdx + 1 < dstIp.size) {
+            sum += (((dstIp[addrIdx].toInt() and 0xFF) shl 8) or (dstIp[addrIdx + 1].toInt() and 0xFF)).toLong()
+            addrIdx += 2
+        }
+        // RFC 8200 / RFC 793: upper-layer length (32-bit for IPv6, 16-bit for IPv4; high word is 0 for < 65535)
+        sum += ((transportLength ushr 16) and 0xFFFF).toLong()
+        sum += (transportLength and 0xFFFF).toLong()
         sum += protocol.toLong()
-        sum += transportLength.toLong()
 
         var i = 0
         while (i + 1 < transportLength) {
