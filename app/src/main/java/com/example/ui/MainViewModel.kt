@@ -28,6 +28,7 @@ enum class AppFilterTab(val label: String) {
     ALL("All"),
     USER_APPS("User Apps"),
     SYSTEM_APPS("System Apps"),
+    SHARED_UIDS("Shared UIDs"),
     WIFI_ONLY("Wi-Fi Only"),
     MOBILE_ONLY("Mobile Only"),
     BLOCKED("Blocked"),
@@ -37,6 +38,7 @@ enum class AppFilterTab(val label: String) {
 enum class AppSortOrder(val label: String) {
     RULE_PRIORITY("Active Rules First"),
     MOST_DATA("Highest Data Usage"),
+    UID_ASC("UID Order"),
     ALPHABETICAL("A – Z"),
 }
 
@@ -44,14 +46,17 @@ data class AppNetworkItem(
     val info: InstalledAppInfo,
     val mode: NetworkMode,
     val effectiveStatusText: String,
+    val matchedMemberHint: String? = null,
 )
 
 data class AppsUiState(
     val isLoading: Boolean = true,
     val apps: List<AppNetworkItem> = emptyList(),
     val totalInstalledCount: Int = 0,
+    val totalPackageCount: Int = 0,
     val userAppsCount: Int = 0,
     val systemAppsCount: Int = 0,
+    val sharedUidCount: Int = 0,
     val customRuleCount: Int = 0,
     val wifiOnlyCount: Int = 0,
     val mobileOnlyCount: Int = 0,
@@ -100,31 +105,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         filterParamsFlow,
         combine(networkMonitor.state, VpnStatusManager.state) { net, vpn -> net to vpn },
     ) { loading, installed, rulesMap, params, (netState, vpnState) ->
+        val queryTrimmed = params.query.trim()
         val items = installed.map { app ->
-            val mode = rulesMap[app.packageName] ?: NetworkMode.AUTO
+            val mode = app.allPackageNames
+                .asSequence()
+                .mapNotNull { rulesMap[it] }
+                .firstOrNull { it != NetworkMode.AUTO }
+                ?: NetworkMode.AUTO
+
+            val matchedHint = if (queryTrimmed.isNotEmpty() && app.isSharedUidGroup) {
+                app.memberPackages.firstOrNull { member ->
+                    member.appName.contains(queryTrimmed, ignoreCase = true) ||
+                        member.packageName.contains(queryTrimmed, ignoreCase = true)
+                }?.let { "${it.appName} (${it.packageName})" }
+            } else {
+                null
+            }
+
             AppNetworkItem(
                 info = app,
                 mode = mode,
                 effectiveStatusText = resolveEffectiveStatus(mode, netState, vpnState.isRunning),
+                matchedMemberHint = matchedHint,
             )
         }
 
+        val totalPkgCount = installed.sumOf { it.allPackageNames.size }
         val userCount = items.count { !it.info.isSystemApp }
         val systemCount = items.count { it.info.isSystemApp }
+        val sharedCount = items.count { it.info.isSharedUidGroup }
         val wifiCount = items.count { it.mode == NetworkMode.WIFI_ONLY }
         val mobileCount = items.count { it.mode == NetworkMode.MOBILE_ONLY }
         val blockedCount = items.count { it.mode == NetworkMode.BLOCKED }
         val customCount = wifiCount + mobileCount + blockedCount
 
         val filtered = items.filter { item ->
-            val matchesQuery = params.query.isBlank() ||
-                item.info.appName.contains(params.query, ignoreCase = true) ||
-                item.info.packageName.contains(params.query, ignoreCase = true)
+            val matchesQuery = queryTrimmed.isEmpty() ||
+                item.info.appName.contains(queryTrimmed, ignoreCase = true) ||
+                item.info.packageName.contains(queryTrimmed, ignoreCase = true) ||
+                item.info.uid.toString() == queryTrimmed ||
+                "uid ${item.info.uid}".contains(queryTrimmed, ignoreCase = true) ||
+                item.info.memberPackages.any { member ->
+                    member.appName.contains(queryTrimmed, ignoreCase = true) ||
+                        member.packageName.contains(queryTrimmed, ignoreCase = true)
+                }
 
             val matchesTab = when (params.filter) {
                 AppFilterTab.ALL -> true
                 AppFilterTab.USER_APPS -> !item.info.isSystemApp
                 AppFilterTab.SYSTEM_APPS -> item.info.isSystemApp
+                AppFilterTab.SHARED_UIDS -> item.info.isSharedUidGroup
                 AppFilterTab.WIFI_ONLY -> item.mode == NetworkMode.WIFI_ONLY
                 AppFilterTab.MOBILE_ONLY -> item.mode == NetworkMode.MOBILE_ONLY
                 AppFilterTab.BLOCKED -> item.mode == NetworkMode.BLOCKED
@@ -142,6 +172,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .thenBy { it.info.appName.lowercase() },
             )
             AppSortOrder.MOST_DATA -> filtered.sortedByDescending { it.info.totalBytes }
+            AppSortOrder.UID_ASC -> filtered.sortedBy { it.info.uid }
             AppSortOrder.ALPHABETICAL -> filtered.sortedBy { it.info.appName.lowercase() }
         }
 
@@ -149,8 +180,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isLoading = loading,
             apps = sorted,
             totalInstalledCount = items.size,
+            totalPackageCount = totalPkgCount,
             userAppsCount = userCount,
             systemAppsCount = systemCount,
+            sharedUidCount = sharedCount,
             customRuleCount = customCount,
             wifiOnlyCount = wifiCount,
             mobileOnlyCount = mobileCount,
@@ -202,9 +235,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAppNetworkMode(app: InstalledAppInfo, mode: NetworkMode) {
         viewModelScope.launch {
-            rulesRepository.setAppMode(app.packageName, app.appName, mode)
+            rulesRepository.setGroupMode(app, mode)
             if (!VpnStatusManager.state.value.isRunning && mode != NetworkMode.AUTO) {
-                bannerMessageFlow.value = "Rule saved for ${app.appName}. Tap Activate to enforce routing."
+                val targetLabel = if (app.isSharedUidGroup) {
+                    "${app.appName} (UID ${app.uid}, ${app.memberPackages.size} packages)"
+                } else {
+                    app.appName
+                }
+                bannerMessageFlow.value = "Rule saved for $targetLabel. Tap Activate to enforce routing."
             }
         }
     }
@@ -213,8 +251,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val count = rulesRepository.applyPreset(preset, installedAppsFlow.value)
             bannerMessageFlow.value = when (preset) {
-                RoutingPreset.RESET_AUTO -> "All apps restored to Auto system routing."
-                else -> "${preset.title} applied to $count apps."
+                RoutingPreset.RESET_AUTO -> "All apps and UID groups restored to Auto system routing."
+                else -> "${preset.title} applied to $count apps/UID groups."
             }
         }
     }

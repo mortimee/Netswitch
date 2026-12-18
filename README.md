@@ -4,7 +4,8 @@
 
 ## Features
 
-- **Instant Per-App Network Control:** Switch any user or system app between **Auto**, **Wi-Fi**, **Mobile**, and **Off** directly from the main dashboard.
+- **All Packages & UID Grouping:** Queries installed, disabled, and hidden system packages (`MATCH_UNINSTALLED_PACKAGES | MATCH_DISABLED_COMPONENTS` with `QUERY_ALL_PACKAGES`) and groups shared-UID packages (such as `UID 1000` Android System, Samsung GNSS/Fused Location, and MDM agents) together just like InviZible Pro.
+- **Instant Per-App & Per-UID Control:** Switch any user app, Samsung One UI app, or system UID group between **Auto**, **Wi-Fi**, **Mobile**, and **Off** directly from the main dashboard.
 - **Local `VpnService` Router:** Intercepts and enforces per-app rules locally on-device with Room persistence (`netswitch.db`), binding **Mobile Only** apps directly to cellular sockets when Wi-Fi is active.
 - **One UI Quick Settings Tile:** Toggle the NetSwitch shield straight from your Quick Panel (`NetSwitchTileService`).
 - **One-Tap Routing Profiles:** Apply **Data Saver Shield**, **Public Wi-Fi Guard**, **Focus Offline**, or **Reset All to Auto** in a single tap.

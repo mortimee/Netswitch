@@ -77,11 +77,11 @@ fun AppsDashboardScreen(
     onDismissBanner: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var selectedDetailPkg by remember { mutableStateOf<String?>(null) }
+    var selectedDetailUid by remember { mutableStateOf<Int?>(null) }
     var showSortMenu by remember { mutableStateOf(false) }
 
-    val selectedDetailItem = remember(selectedDetailPkg, uiState.apps) {
-        selectedDetailPkg?.let { pkg -> uiState.apps.firstOrNull { it.info.packageName == pkg } }
+    val selectedDetailItem = remember(selectedDetailUid, uiState.apps) {
+        selectedDetailUid?.let { uid -> uiState.apps.firstOrNull { it.info.uid == uid } }
     }
 
     BoxWithConstraints(
@@ -139,13 +139,13 @@ fun AppsDashboardScreen(
                     } else {
                         items(
                             items = uiState.apps,
-                            key = { it.info.packageName },
+                            key = { it.info.uid },
                         ) { item ->
                             AppNetworkCard(
                                 item = item,
                                 appsRepository = appsRepository,
                                 onSelectMode = { mode -> onSetAppMode(item, mode) },
-                                onOpenDetails = { selectedDetailPkg = item.info.packageName },
+                                onOpenDetails = { selectedDetailUid = item.info.uid },
                             )
                         }
                     }
@@ -177,13 +177,13 @@ fun AppsDashboardScreen(
                     } else {
                         items(
                             items = uiState.apps,
-                            key = { it.info.packageName },
+                            key = { it.info.uid },
                         ) { item ->
                             AppNetworkCard(
                                 item = item,
                                 appsRepository = appsRepository,
                                 onSelectMode = { mode -> onSetAppMode(item, mode) },
-                                onOpenDetails = { selectedDetailPkg = item.info.packageName },
+                                onOpenDetails = { selectedDetailUid = item.info.uid },
                             )
                         }
                     }
@@ -197,8 +197,8 @@ fun AppsDashboardScreen(
             item = selectedDetailItem,
             appsRepository = appsRepository,
             onSelectMode = { mode -> onSetAppMode(selectedDetailItem, mode) },
-            onLaunchApp = { onLaunchApp(selectedDetailItem.info.packageName) },
-            onDismiss = { selectedDetailPkg = null },
+            onLaunchApp = onLaunchApp,
+            onDismiss = { selectedDetailUid = null },
         )
     }
 }
@@ -361,6 +361,7 @@ private fun DashboardControlsHeader(
                     AppFilterTab.ALL -> " (${uiState.totalInstalledCount})"
                     AppFilterTab.USER_APPS -> " (${uiState.userAppsCount})"
                     AppFilterTab.SYSTEM_APPS -> " (${uiState.systemAppsCount})"
+                    AppFilterTab.SHARED_UIDS -> " (${uiState.sharedUidCount})"
                     AppFilterTab.WIFI_ONLY -> if (uiState.wifiOnlyCount > 0) " (${uiState.wifiOnlyCount})" else ""
                     AppFilterTab.MOBILE_ONLY -> if (uiState.mobileOnlyCount > 0) " (${uiState.mobileOnlyCount})" else ""
                     AppFilterTab.BLOCKED -> if (uiState.blockedCount > 0) " (${uiState.blockedCount})" else ""

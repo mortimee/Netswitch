@@ -12,7 +12,7 @@
     <string name="mode_wifi_only">Wi-Fi</string>
     <string name="mode_mobile_only">Mobile</string>
     <string name="mode_blocked">Off</string>
-    <string name="search_apps_hint">Search installed apps...</string>
+    <string name="search_apps_hint">Search apps, packages, or UID...</string>
     <string name="router_active">Shield Active</string>
     <string name="router_inactive">Shield Paused</string>
     <string name="start_shield">Activate</string>

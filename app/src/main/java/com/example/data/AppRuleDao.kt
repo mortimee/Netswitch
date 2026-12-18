@@ -23,6 +23,9 @@ interface AppRuleDao {
     @Query("DELETE FROM app_rules WHERE packageName = :packageName")
     suspend fun deleteRule(packageName: String)
 
+    @Query("DELETE FROM app_rules WHERE packageName IN (:packageNames)")
+    suspend fun deleteRules(packageNames: List<String>)
+
     @Query("DELETE FROM app_rules")
     suspend fun clearAllRules()
 }

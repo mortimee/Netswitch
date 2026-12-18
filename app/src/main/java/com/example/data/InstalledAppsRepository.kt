@@ -4,12 +4,15 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.net.TrafficStats
+import android.os.Build
+import android.os.Process
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +30,17 @@ enum class AppCategory(val label: String) {
     UTILITY("Apps"),
 }
 
+data class MemberPackageInfo(
+    val packageName: String,
+    val appName: String,
+    val versionName: String,
+    val isSystemApp: Boolean,
+    val isSamsungApp: Boolean,
+    val hasLaunchIntent: Boolean,
+    val isEnabled: Boolean,
+    val hasInternetPermission: Boolean,
+)
+
 data class InstalledAppInfo(
     val packageName: String,
     val appName: String,
@@ -38,9 +52,16 @@ data class InstalledAppInfo(
     val category: AppCategory,
     val rxBytes: Long,
     val txBytes: Long,
+    val memberPackages: List<MemberPackageInfo> = emptyList(),
 ) {
     val totalBytes: Long
         get() = rxBytes + txBytes
+
+    val isSharedUidGroup: Boolean
+        get() = memberPackages.size > 1
+
+    val allPackageNames: List<String>
+        get() = if (memberPackages.isEmpty()) listOf(packageName) else memberPackages.map { it.packageName }
 }
 
 class InstalledAppsRepository(context: Context) {
@@ -54,57 +75,101 @@ class InstalledAppsRepository(context: Context) {
             .mapNotNull { it.activityInfo?.packageName }
             .toSet()
 
-        val allApps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-        val seenPackages = HashSet<String>()
-        val result = ArrayList<InstalledAppInfo>(allApps.size)
+        val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or
+            PackageManager.MATCH_DISABLED_COMPONENTS or
+            PackageManager.GET_PERMISSIONS
 
-        for (appInfo in allApps) {
-            val pkg = appInfo.packageName ?: continue
+        val allPackages: List<PackageInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledPackages(flags)
+        }
+
+        val membersByUid = LinkedHashMap<Int, MutableList<MemberPackageInfo>>()
+        val seenPackages = HashSet<String>(allPackages.size)
+
+        for (pkgInfo in allPackages) {
+            val pkg = pkgInfo.packageName ?: continue
             if (pkg == appContext.packageName) continue
             if (!seenPackages.add(pkg)) continue
 
+            val appInfo = pkgInfo.applicationInfo ?: continue
+            val uid = appInfo.uid
             val hasLauncher = pkg in launcherPackages || pm.getLaunchIntentForPackage(pkg) != null
-            val pkgInfo = runCatching {
-                pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS)
-            }.getOrNull()
-
-            val usesInternet = pkgInfo?.requestedPermissions?.contains(Manifest.permission.INTERNET) == true ||
+            val usesInternet = pkgInfo.requestedPermissions?.contains(Manifest.permission.INTERNET) == true ||
                 pm.checkPermission(Manifest.permission.INTERNET, pkg) == PackageManager.PERMISSION_GRANTED
-
-            // Include launchable apps and all network-capable system/background apps
-            if (!hasLauncher && !usesInternet) continue
-
             val label = runCatching { pm.getApplicationLabel(appInfo).toString() }
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() } ?: pkg
-            val uid = appInfo.uid
+            val isSys = (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0 ||
+                uid < Process.FIRST_APPLICATION_UID
+            val isSamsung = pkg.startsWith("com.samsung.") ||
+                pkg.startsWith("com.sec.") ||
+                pkg.startsWith("com.wssyncmldm") ||
+                pkg.startsWith("com.knox.")
+
+            val member = MemberPackageInfo(
+                packageName = pkg,
+                appName = label,
+                versionName = pkgInfo.versionName ?: "1.0",
+                isSystemApp = isSys,
+                isSamsungApp = isSamsung,
+                hasLaunchIntent = hasLauncher,
+                isEnabled = appInfo.enabled,
+                hasInternetPermission = usesInternet,
+            )
+
+            membersByUid.getOrPut(uid) { mutableListOf() }.add(member)
+        }
+
+        val groupedResult = ArrayList<InstalledAppInfo>(membersByUid.size)
+        for ((uid, rawMembers) in membersByUid) {
+            val sortedMembers = rawMembers.sortedWith(
+                compareBy<MemberPackageInfo> { !it.hasLaunchIntent }
+                    .thenBy { it.packageName != "android" }
+                    .thenBy { !it.isEnabled }
+                    .thenBy { it.appName.lowercase() },
+            )
+            val primary = pickPrimaryMember(uid, sortedMembers)
+            val groupName = resolveUidGroupDisplayName(uid, primary, sortedMembers.size)
+
             val rx = TrafficStats.getUidRxBytes(uid).let {
                 if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
             }
             val tx = TrafficStats.getUidTxBytes(uid).let {
                 if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
             }
-            val isSys = (appInfo.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
-            val isSamsung = pkg.startsWith("com.samsung.") || pkg.startsWith("com.sec.")
 
-            result.add(
+            val anySystem = sortedMembers.any { it.isSystemApp } || uid < Process.FIRST_APPLICATION_UID
+            val anySamsung = sortedMembers.any { it.isSamsungApp }
+            val anyLaunchable = sortedMembers.any { it.hasLaunchIntent }
+
+            groupedResult.add(
                 InstalledAppInfo(
-                    packageName = pkg,
-                    appName = label,
+                    packageName = primary.packageName,
+                    appName = groupName,
                     uid = uid,
-                    versionName = pkgInfo?.versionName ?: "1.0",
-                    isSystemApp = isSys,
-                    isSamsungApp = isSamsung,
-                    hasLaunchIntent = hasLauncher,
-                    category = inferCategory(pkg, label, isSamsung, isSys, hasLauncher),
+                    versionName = primary.versionName,
+                    isSystemApp = anySystem,
+                    isSamsungApp = anySamsung,
+                    hasLaunchIntent = anyLaunchable,
+                    category = inferCategory(
+                        pkg = primary.packageName,
+                        label = groupName,
+                        isSamsung = anySamsung,
+                        isSystem = anySystem,
+                    ),
                     rxBytes = rx,
                     txBytes = tx,
+                    memberPackages = sortedMembers,
                 ),
             )
         }
 
-        result.sortedWith(
+        groupedResult.sortedWith(
             compareBy<InstalledAppInfo> { !it.hasLaunchIntent }
+                .thenBy { it.uid }
                 .thenBy { it.appName.lowercase() },
         )
     }
@@ -119,6 +184,33 @@ class InstalledAppsRepository(context: Context) {
 
     fun getLaunchIntent(packageName: String): Intent? {
         return pm.getLaunchIntentForPackage(packageName)
+    }
+
+    private fun pickPrimaryMember(
+        uid: Int,
+        sortedMembers: List<MemberPackageInfo>,
+    ): MemberPackageInfo {
+        if (uid == Process.SYSTEM_UID) {
+            sortedMembers.firstOrNull { it.packageName == "android" }?.let { return it }
+        }
+        return sortedMembers.firstOrNull { it.hasLaunchIntent } ?: sortedMembers.first()
+    }
+
+    private fun resolveUidGroupDisplayName(
+        uid: Int,
+        primary: MemberPackageInfo,
+        count: Int,
+    ): String {
+        return when (uid) {
+            Process.SYSTEM_UID -> "Android System"
+            Process.PHONE_UID -> "Phone & Radio Services"
+            1002 -> "Bluetooth System"
+            1010 -> "Wi-Fi Subsystem"
+            1013 -> "Media Server"
+            1027 -> "NFC Service"
+            2000 -> "ADB / Shell"
+            else -> if (count > 1) "${primary.appName} (+${count - 1})" else primary.appName
+        }
     }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
@@ -137,7 +229,6 @@ class InstalledAppsRepository(context: Context) {
         label: String,
         isSamsung: Boolean,
         isSystem: Boolean,
-        hasLauncher: Boolean,
     ): AppCategory {
         val hay = "${pkg.lowercase()} ${label.lowercase()}"
         return when {
@@ -161,7 +252,6 @@ class InstalledAppsRepository(context: Context) {
                 hay.contains("spay") -> AppCategory.FINANCE
 
             isSamsung -> AppCategory.SAMSUNG
-            isSystem && !hasLauncher -> AppCategory.SYSTEM
             isSystem -> AppCategory.SYSTEM
             else -> AppCategory.UTILITY
         }

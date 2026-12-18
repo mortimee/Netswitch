@@ -26,7 +26,7 @@ enum class RoutingPreset(
     RESET_AUTO(
         id = "reset_auto",
         title = "Reset All to Auto",
-        subtitle = "Restores every installed app back to default system network switching.",
+        subtitle = "Restores every installed app and UID group back to default system network switching.",
     ),
 }
 
@@ -42,22 +42,41 @@ class RulesRepository(
     val recentTrafficEvents: Flow<List<TrafficEventEntity>> =
         trafficEventDao.observeRecentEvents()
 
-    suspend fun setAppMode(
-        packageName: String,
-        appName: String,
+    suspend fun setGroupMode(
+        app: InstalledAppInfo,
         mode: NetworkMode,
     ) {
+        val packages = app.allPackageNames
         if (mode == NetworkMode.AUTO) {
-            appRuleDao.deleteRule(packageName)
+            if (packages.size == 1) {
+                appRuleDao.deleteRule(packages.first())
+            } else {
+                packages.chunked(500).forEach { chunk ->
+                    appRuleDao.deleteRules(chunk)
+                }
+            }
         } else {
-            appRuleDao.upsertRule(
-                AppRuleEntity(
-                    packageName = packageName,
-                    appName = appName,
-                    mode = mode.storageKey,
-                    updatedAt = System.currentTimeMillis(),
-                ),
-            )
+            val now = System.currentTimeMillis()
+            val entities = if (app.memberPackages.isNotEmpty()) {
+                app.memberPackages.map { member ->
+                    AppRuleEntity(
+                        packageName = member.packageName,
+                        appName = member.appName,
+                        mode = mode.storageKey,
+                        updatedAt = now,
+                    )
+                }
+            } else {
+                listOf(
+                    AppRuleEntity(
+                        packageName = app.packageName,
+                        appName = app.appName,
+                        mode = mode.storageKey,
+                        updatedAt = now,
+                    ),
+                )
+            }
+            appRuleDao.upsertRules(entities)
         }
     }
 
@@ -72,6 +91,7 @@ class RulesRepository(
 
         val now = System.currentTimeMillis()
         val updatedRules = mutableListOf<AppRuleEntity>()
+        var matchedGroupCount = 0
 
         for (app in apps) {
             val targetMode = when (preset) {
@@ -91,21 +111,35 @@ class RulesRepository(
             }
 
             if (targetMode != null) {
-                updatedRules.add(
-                    AppRuleEntity(
-                        packageName = app.packageName,
-                        appName = app.appName,
-                        mode = targetMode.storageKey,
-                        updatedAt = now,
-                    ),
-                )
+                matchedGroupCount++
+                if (app.memberPackages.isNotEmpty()) {
+                    for (member in app.memberPackages) {
+                        updatedRules.add(
+                            AppRuleEntity(
+                                packageName = member.packageName,
+                                appName = member.appName,
+                                mode = targetMode.storageKey,
+                                updatedAt = now,
+                            ),
+                        )
+                    }
+                } else {
+                    updatedRules.add(
+                        AppRuleEntity(
+                            packageName = app.packageName,
+                            appName = app.appName,
+                            mode = targetMode.storageKey,
+                            updatedAt = now,
+                        ),
+                    )
+                }
             }
         }
 
         if (updatedRules.isNotEmpty()) {
             appRuleDao.upsertRules(updatedRules)
         }
-        return updatedRules.size
+        return matchedGroupCount
     }
 
     suspend fun recordTrafficEvent(event: TrafficEventEntity) {

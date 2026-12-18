@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -22,6 +23,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Card
@@ -33,7 +36,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -98,6 +104,8 @@ fun AppNetworkCard(
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalNetSwitchColors.current
+    var showMemberPreview by rememberSaveable(item.info.uid) { mutableStateOf(false) }
+
     val modeAccent = when (item.mode) {
         NetworkMode.AUTO -> MaterialTheme.colorScheme.onSurfaceVariant
         NetworkMode.WIFI_ONLY -> semantic.wifiAccent
@@ -117,7 +125,7 @@ fun AppNetworkCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .testTag("app_card_${item.info.packageName}"),
+            .testTag("app_card_uid_${item.info.uid}"),
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,
@@ -202,6 +210,17 @@ fun AppNetworkCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+
+                    if (item.matchedMemberHint != null) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = "Matched: ${item.matchedMemberHint}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))
@@ -213,19 +232,113 @@ fun AppNetworkCard(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = item.info.category.label,
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "UID ${item.info.uid}",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            if (item.info.isSharedUidGroup) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showMemberPreview = !showMemberPreview }
+                        .testTag("expand_uid_${item.info.uid}"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "${item.info.memberPackages.size} shared packages in UID ${item.info.uid}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (showMemberPreview) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (showMemberPreview) "Collapse packages" else "Show packages",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = showMemberPreview) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val previewLimit = 6
+                        item.info.memberPackages.take(previewLimit).forEach { member ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = member.appName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = member.packageName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (!member.isEnabled) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Disabled",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = semantic.autoAccent,
+                                    )
+                                }
+                            }
+                        }
+                        if (item.info.memberPackages.size > previewLimit) {
+                            Text(
+                                text = "Tap app header above to view all ${item.info.memberPackages.size} packages",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clickable(onClick = onOpenDetails)
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Instant 4-way network selector without opening Settings
             NetworkModeSegmentedBar(
                 selectedMode = item.mode,
-                packageName = item.info.packageName,
+                packageName = "${item.info.uid}_${item.info.packageName}",
                 onSelectMode = onSelectMode,
             )
         }
