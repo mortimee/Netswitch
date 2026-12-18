@@ -28,6 +28,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ImportExport
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lan
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -74,6 +76,7 @@ import com.example.data.InstalledAppsRepository
 import com.example.data.NetworkMode
 import com.example.ui.AppNetworkItem
 import com.example.ui.AppsUiState
+import com.example.ui.SecurityUiState
 import com.example.ui.components.AppDetailBottomSheet
 import com.example.ui.components.AppIconThumbnail
 import com.example.ui.theme.LocalNetSwitchColors
@@ -81,10 +84,12 @@ import com.example.ui.theme.LocalNetSwitchColors
 @Composable
 fun InvizibleStyleFirewallScreen(
     uiState: AppsUiState,
+    securityState: SecurityUiState,
     appsRepository: InstalledAppsRepository,
     onToggleShield: () -> Unit,
     onToggleWhitelistMode: (Boolean) -> Unit,
     onToggleShowSystemApps: () -> Unit,
+    onFirewallLockClick: () -> Unit,
     onSearchQueryChanged: (String) -> Unit,
     onToggleLan: (AppNetworkItem) -> Unit,
     onToggleWifi: (AppNetworkItem) -> Unit,
@@ -160,6 +165,29 @@ fun InvizibleStyleFirewallScreen(
                         Spacer(modifier = Modifier.width(4.dp))
 
                         IconButton(
+                            onClick = onFirewallLockClick,
+                            modifier = Modifier.testTag("firewall_lock_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                                    Icons.Default.Lock
+                                } else {
+                                    Icons.Default.LockOpen
+                                },
+                                contentDescription = when {
+                                    !securityState.hasFirewallPassword -> "Set firewall password"
+                                    securityState.isFirewallLocked -> "Unlock firewall"
+                                    else -> "Lock firewall"
+                                },
+                                tint = when {
+                                    !securityState.hasFirewallPassword -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    securityState.isFirewallLocked -> semantic.bypassOrange
+                                    else -> semantic.allowGreen
+                                },
+                            )
+                        }
+
+                        IconButton(
                             onClick = onToggleShowSystemApps,
                             modifier = Modifier.testTag("toggle_system_apps_button"),
                         ) {
@@ -177,6 +205,45 @@ fun InvizibleStyleFirewallScreen(
                         onToggleShield = onToggleShield,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
+
+                    AnimatedVisibility(visible = securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = semantic.bypassOrange.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, semantic.bypassOrange.copy(alpha = 0.45f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Lock,
+                                    contentDescription = stringResource(R.string.firewall_locked_title),
+                                    tint = semantic.bypassOrange,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.firewall_lock_banner),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = onFirewallLockClick,
+                                    modifier = Modifier.testTag("firewall_banner_unlock_button"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.unlock_action),
+                                        color = semantic.bypassOrange,
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     AnimatedVisibility(visible = uiState.statusBannerMessage != null) {
                         Surface(

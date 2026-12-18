@@ -2,9 +2,11 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -40,8 +42,11 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -49,6 +54,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -56,6 +64,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ui.MainViewModel
+import com.example.ui.components.InstallActivationScreen
+import com.example.ui.components.ManageFirewallPasswordDialog
+import com.example.ui.components.UnlockFirewallDialog
 import com.example.ui.screens.InvizibleStyleFirewallScreen
 import com.example.ui.screens.ProfilesScreen
 import com.example.ui.screens.TrafficMonitorScreen
@@ -99,24 +110,53 @@ private val TOP_DESTINATIONS = listOf(
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
+    private var autoRequestVpnState by mutableStateOf(false)
+    private var pauseRequestTokenState by mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableShowWhenLocked()
         enableEdgeToEdge()
-        val autoRequestVpn = intent?.getBooleanExtra(EXTRA_AUTO_REQUEST_VPN, false) == true
+        handleIntentExtras(intent)
 
         setContent {
             NetSwitchTheme {
                 NetSwitchRootScreen(
                     viewModel = viewModel,
-                    autoRequestVpn = autoRequestVpn,
+                    autoRequestVpn = autoRequestVpnState,
+                    pauseRequestToken = pauseRequestTokenState,
                 )
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntentExtras(intent)
+    }
+
+    private fun handleIntentExtras(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_REQUEST_VPN, false) == true) {
+            autoRequestVpnState = true
+        }
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_PAUSE_VPN, false) == true) {
+            pauseRequestTokenState += 1
+        }
+    }
+
+    private fun enableShowWhenLocked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
+        }
+    }
+
     companion object {
         const val EXTRA_AUTO_REQUEST_VPN = "extra_auto_request_vpn"
+        const val EXTRA_REQUEST_PAUSE_VPN = "extra_request_pause_vpn"
     }
 }
 
@@ -125,10 +165,35 @@ class MainActivity : ComponentActivity() {
 fun NetSwitchRootScreen(
     viewModel: MainViewModel,
     autoRequestVpn: Boolean,
+    pauseRequestToken: Int,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val securityState by viewModel.securityState.collectAsStateWithLifecycle()
     val trafficEvents by viewModel.trafficEvents.collectAsStateWithLifecycle()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.lockFirewallNow()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    if (!securityState.isInstallUnlocked) {
+        InstallActivationScreen(
+            errorMessage = securityState.activationError,
+            onSubmitCode = viewModel::submitActivationCode,
+            onClearError = viewModel::clearActivationError,
+        )
+        return
+    }
+
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_APPS
@@ -179,6 +244,12 @@ fun NetSwitchRootScreen(
     LaunchedEffect(autoRequestVpn) {
         if (autoRequestVpn && !uiState.vpnState.isRunning) {
             requestStartOrToggleVpn()
+        }
+    }
+
+    LaunchedEffect(pauseRequestToken) {
+        if (pauseRequestToken > 0 && uiState.vpnState.isRunning) {
+            viewModel.stopVpnRouter()
         }
     }
 
@@ -289,10 +360,18 @@ fun NetSwitchRootScreen(
                         composable(ROUTE_APPS) {
                             InvizibleStyleFirewallScreen(
                                 uiState = uiState,
+                                securityState = securityState,
                                 appsRepository = viewModel.appsRepository,
                                 onToggleShield = requestStartOrToggleVpn,
                                 onToggleWhitelistMode = viewModel::onToggleWhitelistMode,
                                 onToggleShowSystemApps = viewModel::onToggleShowSystemApps,
+                                onFirewallLockClick = {
+                                    when {
+                                        !securityState.hasFirewallPassword -> viewModel.openManagePasswordDialog()
+                                        securityState.isFirewallLocked -> viewModel.openUnlockDialog()
+                                        else -> viewModel.lockFirewallNow()
+                                    }
+                                },
                                 onSearchQueryChanged = viewModel::onSearchQueryChanged,
                                 onToggleLan = viewModel::toggleLan,
                                 onToggleWifi = viewModel::toggleWifi,
@@ -307,9 +386,20 @@ fun NetSwitchRootScreen(
                         }
                         composable(ROUTE_PROFILES) {
                             ProfilesScreen(
+                                securityState = securityState,
                                 onApplyPreset = { preset ->
-                                    viewModel.applyPreset(preset)
-                                    navigateTo(ROUTE_APPS)
+                                    viewModel.runProtectedAction {
+                                        viewModel.applyPreset(preset)
+                                        navigateTo(ROUTE_APPS)
+                                    }
+                                },
+                                onOpenManagePassword = viewModel::openManagePasswordDialog,
+                                onToggleLock = {
+                                    if (securityState.isFirewallLocked) {
+                                        viewModel.openUnlockDialog()
+                                    } else {
+                                        viewModel.lockFirewallNow()
+                                    }
                                 },
                             )
                         }
@@ -324,5 +414,26 @@ fun NetSwitchRootScreen(
                 }
             }
         }
+    }
+
+    if (securityState.showUnlockDialog) {
+        UnlockFirewallDialog(
+            errorMessage = securityState.unlockError,
+            onSubmit = viewModel::submitUnlockPassword,
+            onDismiss = viewModel::dismissUnlockDialog,
+            onClearError = viewModel::clearUnlockError,
+        )
+    }
+
+    if (securityState.showManagePasswordDialog) {
+        ManageFirewallPasswordDialog(
+            hasExistingPassword = securityState.hasFirewallPassword,
+            errorMessage = securityState.passwordDialogError,
+            onSetPassword = viewModel::setFirewallPassword,
+            onChangePassword = viewModel::changeFirewallPassword,
+            onRemovePassword = viewModel::removeFirewallPassword,
+            onDismiss = viewModel::dismissManagePasswordDialog,
+            onClearError = viewModel::clearPasswordDialogError,
+        )
     }
 }

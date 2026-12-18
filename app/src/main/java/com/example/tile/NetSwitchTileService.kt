@@ -7,6 +7,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.example.MainActivity
 import com.example.R
+import com.example.security.SecurityManager
 import com.example.vpn.AppNetworkVpnService
 import com.example.vpn.VpnStatusManager
 
@@ -21,31 +22,39 @@ class NetSwitchTileService : TileService() {
         super.onClick()
         val isRunning = VpnStatusManager.state.value.isRunning
         if (isRunning) {
-            AppNetworkVpnService.stopService(this)
-            syncTileState(overrideRunning = false)
+            if (SecurityManager(this).hasFirewallPassword()) {
+                launchMainActivity(extraKey = MainActivity.EXTRA_REQUEST_PAUSE_VPN, requestCode = 202)
+            } else {
+                AppNetworkVpnService.stopService(this)
+                syncTileState(overrideRunning = false)
+            }
         } else {
             val prepareIntent = VpnService.prepare(this)
             if (prepareIntent == null) {
                 AppNetworkVpnService.startService(this)
                 syncTileState(overrideRunning = true)
             } else {
-                val launchIntent = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    putExtra(MainActivity.EXTRA_AUTO_REQUEST_VPN, true)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val pendingIntent = android.app.PendingIntent.getActivity(
-                        this,
-                        201,
-                        launchIntent,
-                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
-                    )
-                    startActivityAndCollapse(pendingIntent)
-                } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(launchIntent)
-                }
+                launchMainActivity(extraKey = MainActivity.EXTRA_AUTO_REQUEST_VPN, requestCode = 201)
             }
+        }
+    }
+
+    private fun launchMainActivity(extraKey: String, requestCode: Int) {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(extraKey, true)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pendingIntent = android.app.PendingIntent.getActivity(
+                this,
+                requestCode,
+                launchIntent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+            startActivityAndCollapse(pendingIntent)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(launchIntent)
         }
     }
 

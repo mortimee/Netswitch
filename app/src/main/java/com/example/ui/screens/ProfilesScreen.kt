@@ -21,6 +21,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DataSaverOn
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
@@ -29,20 +32,26 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.RoutingPreset
+import com.example.ui.SecurityUiState
 import com.example.ui.theme.LocalNetSwitchColors
 
 @Composable
 fun ProfilesScreen(
+    securityState: SecurityUiState,
     onApplyPreset: (RoutingPreset) -> Unit,
+    onOpenManagePassword: () -> Unit,
+    onToggleLock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalNetSwitchColors.current
@@ -145,8 +154,150 @@ fun ProfilesScreen(
                 }
             }
 
+            item(key = "security_settings") {
+                SecuritySettingsCard(
+                    securityState = securityState,
+                    onOpenManagePassword = onOpenManagePassword,
+                    onToggleLock = onToggleLock,
+                )
+            }
+
             item(key = "quick_panel_tip") {
                 QuickPanelIntegrationCard(icon = Icons.Default.Tune)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecuritySettingsCard(
+    securityState: SecurityUiState,
+    onOpenManagePassword: () -> Unit,
+    onToggleLock: () -> Unit,
+) {
+    val semantic = LocalNetSwitchColors.current
+    val statusText = when {
+        !securityState.hasFirewallPassword -> "No firewall password set"
+        securityState.isFirewallLocked -> "Protected • Currently Locked"
+        else -> "Protected • Currently Unlocked"
+    }
+    val statusColor = when {
+        !securityState.hasFirewallPassword -> MaterialTheme.colorScheme.onSurfaceVariant
+        securityState.isFirewallLocked -> semantic.bypassOrange
+        else -> semantic.allowGreen
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("firewall_security_card"),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = statusColor.copy(alpha = 0.16f),
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                                Icons.Default.Lock
+                            } else {
+                                Icons.Default.LockOpen
+                            },
+                            contentDescription = "Firewall password protection",
+                            tint = statusColor,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Firewall Password",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = statusColor,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "Lock your firewall rules, presets, and shield pause button with a custom password. Locks automatically whenever you leave the app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = onOpenManagePassword,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = semantic.allowGreen,
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("manage_firewall_password_button"),
+                ) {
+                    Text(
+                        text = if (securityState.hasFirewallPassword) {
+                            "Change / Remove"
+                        } else {
+                            "Set Password"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+
+                if (securityState.hasFirewallPassword) {
+                    OutlinedButton(
+                        onClick = onToggleLock,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("profiles_lock_toggle_button"),
+                    ) {
+                        Text(
+                            text = if (securityState.isFirewallLocked) "Unlock" else "Lock Now",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.PhoneAndroid,
+                    contentDescription = "Lock screen launch enabled",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Lock screen access enabled — open NetSwitch from the lock screen shortcut or notification without unlocking the phone.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

@@ -21,6 +21,7 @@ import com.example.data.DeviceNetworkState
 import com.example.data.NetSwitchDatabase
 import com.example.data.NetworkMonitor
 import com.example.data.RulesRepository
+import com.example.security.SecurityManager
 import com.example.tile.NetSwitchTileService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,16 @@ class AppNetworkVpnService : VpnService() {
         if (intent?.action == ACTION_STOP) {
             stopRouter()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_REFRESH_NOTIFICATION) {
+            if (VpnStatusManager.state.value.isRunning) {
+                val rt = VpnStatusManager.state.value
+                val count = rt.wifiOnlyCount + rt.mobileOnlyCount + rt.blockedCount
+                updateNotification(
+                    if (count == 0) "Ready — all apps on Auto" else "$count custom rules active",
+                )
+            }
+            return START_STICKY
         }
 
         startForegroundCompat("Starting per-app router...")
@@ -254,15 +265,29 @@ class AppNetworkVpnService : VpnService() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val stopIntent = Intent(this, AppNetworkVpnService::class.java).apply {
-            action = ACTION_STOP
+        val hasFirewallPassword = SecurityManager(this).hasFirewallPassword()
+        val pausePending = if (hasFirewallPassword) {
+            val unlockPauseIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_REQUEST_PAUSE_VPN, true)
+            }
+            PendingIntent.getActivity(
+                this,
+                102,
+                unlockPauseIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        } else {
+            val stopIntent = Intent(this, AppNetworkVpnService::class.java).apply {
+                action = ACTION_STOP
+            }
+            PendingIntent.getService(
+                this,
+                101,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
         }
-        val stopPending = PendingIntent.getService(
-            this,
-            101,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_netswitch)
@@ -270,8 +295,9 @@ class AppNetworkVpnService : VpnService() {
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openPending)
-            .addAction(0, getString(R.string.vpn_action_stop), stopPending)
+            .addAction(0, getString(R.string.vpn_action_stop), pausePending)
             .build()
     }
 
@@ -304,6 +330,7 @@ class AppNetworkVpnService : VpnService() {
         const val NOTIFICATION_ID = 4201
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
+        const val ACTION_REFRESH_NOTIFICATION = "com.example.vpn.ACTION_REFRESH_NOTIFICATION"
 
         fun startService(context: Context) {
             val intent = Intent(context, AppNetworkVpnService::class.java).apply {
@@ -321,6 +348,14 @@ class AppNetworkVpnService : VpnService() {
                 action = ACTION_STOP
             }
             context.startService(intent)
+        }
+
+        fun refreshNotificationIfRunning(context: Context) {
+            if (!VpnStatusManager.state.value.isRunning) return
+            val intent = Intent(context, AppNetworkVpnService::class.java).apply {
+                action = ACTION_REFRESH_NOTIFICATION
+            }
+            runCatching { context.startService(intent) }
         }
     }
 }

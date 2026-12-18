@@ -16,14 +16,17 @@ import com.example.data.NetworkMonitor
 import com.example.data.RoutingPreset
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
+import com.example.security.SecurityManager
 import com.example.vpn.AppNetworkVpnService
 import com.example.vpn.VpnRuntimeState
 import com.example.vpn.VpnStatusManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class AppFilterTab(val label: String) {
@@ -86,12 +89,37 @@ data class AppsUiState(
     val statusBannerMessage: String? = null,
 )
 
+data class SecurityUiState(
+    val isInstallUnlocked: Boolean = false,
+    val hasFirewallPassword: Boolean = false,
+    val isFirewallLocked: Boolean = false,
+    val showUnlockDialog: Boolean = false,
+    val showManagePasswordDialog: Boolean = false,
+    val activationError: String? = null,
+    val unlockError: String? = null,
+    val passwordDialogError: String? = null,
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val db = NetSwitchDatabase.getInstance(application)
     val appsRepository = InstalledAppsRepository(application)
     private val rulesRepository = RulesRepository(db.appRuleDao(), db.trafficEventDao())
     private val networkMonitor = NetworkMonitor.getInstance(application)
+    private val securityManager = SecurityManager(application)
+
+    private var pendingProtectedAction: (() -> Unit)? = null
+    private val _securityState = MutableStateFlow(
+        run {
+            val hasPassword = securityManager.hasFirewallPassword()
+            SecurityUiState(
+                isInstallUnlocked = securityManager.isInstallUnlocked(),
+                hasFirewallPassword = hasPassword,
+                isFirewallLocked = hasPassword,
+            )
+        },
+    )
+    val securityState: StateFlow<SecurityUiState> = _securityState.asStateFlow()
 
     private val installedAppsFlow = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val isLoadingFlow = MutableStateFlow(true)
@@ -264,13 +292,175 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sortOrderFlow.value = order
     }
 
-    fun onToggleWhitelistMode(enabled: Boolean) {
-        isWhitelistModeFlow.value = enabled
-        prefs.edit().putBoolean(KEY_WHITELIST_MODE, enabled).apply()
-        bannerMessageFlow.value = if (enabled) {
-            "Whitelist mode selected — allow only the apps you turn green."
+    fun submitActivationCode(code: String) {
+        if (securityManager.tryUnlockInstallation(code)) {
+            _securityState.update {
+                it.copy(isInstallUnlocked = true, activationError = null)
+            }
         } else {
-            "Blacklist mode selected — block only the apps you turn red."
+            _securityState.update {
+                it.copy(activationError = "Incorrect activation password. Please try again.")
+            }
+        }
+    }
+
+    fun clearActivationError() {
+        _securityState.update { it.copy(activationError = null) }
+    }
+
+    fun runProtectedAction(action: () -> Unit) {
+        val current = _securityState.value
+        if (current.hasFirewallPassword && current.isFirewallLocked) {
+            pendingProtectedAction = action
+            _securityState.update { it.copy(showUnlockDialog = true, unlockError = null) }
+        } else {
+            action()
+        }
+    }
+
+    fun openUnlockDialog() {
+        if (_securityState.value.hasFirewallPassword && _securityState.value.isFirewallLocked) {
+            _securityState.update { it.copy(showUnlockDialog = true, unlockError = null) }
+        }
+    }
+
+    fun dismissUnlockDialog() {
+        pendingProtectedAction = null
+        _securityState.update { it.copy(showUnlockDialog = false, unlockError = null) }
+    }
+
+    fun clearUnlockError() {
+        _securityState.update { it.copy(unlockError = null) }
+    }
+
+    fun submitUnlockPassword(password: String) {
+        if (securityManager.verifyFirewallPassword(password)) {
+            val pending = pendingProtectedAction
+            pendingProtectedAction = null
+            _securityState.update {
+                it.copy(
+                    isFirewallLocked = false,
+                    showUnlockDialog = false,
+                    unlockError = null,
+                )
+            }
+            pending?.invoke()
+        } else {
+            _securityState.update {
+                it.copy(unlockError = "Incorrect firewall password.")
+            }
+        }
+    }
+
+    fun lockFirewallNow() {
+        pendingProtectedAction = null
+        _securityState.update { state ->
+            if (!state.hasFirewallPassword) {
+                state
+            } else {
+                state.copy(
+                    isFirewallLocked = true,
+                    showUnlockDialog = false,
+                    unlockError = null,
+                )
+            }
+        }
+    }
+
+    fun openManagePasswordDialog() {
+        _securityState.update {
+            it.copy(showManagePasswordDialog = true, passwordDialogError = null)
+        }
+    }
+
+    fun dismissManagePasswordDialog() {
+        _securityState.update {
+            it.copy(showManagePasswordDialog = false, passwordDialogError = null)
+        }
+    }
+
+    fun clearPasswordDialogError() {
+        _securityState.update { it.copy(passwordDialogError = null) }
+    }
+
+    fun setFirewallPassword(newPassword: String) {
+        if (newPassword.length < SecurityManager.MIN_FIREWALL_PASSWORD_LENGTH) {
+            _securityState.update {
+                it.copy(passwordDialogError = "Password must be at least ${SecurityManager.MIN_FIREWALL_PASSWORD_LENGTH} characters.")
+            }
+            return
+        }
+        securityManager.setFirewallPassword(newPassword)
+        _securityState.update {
+            it.copy(
+                hasFirewallPassword = true,
+                isFirewallLocked = false,
+                showManagePasswordDialog = false,
+                passwordDialogError = null,
+            )
+        }
+        AppNetworkVpnService.refreshNotificationIfRunning(getApplication())
+        bannerMessageFlow.value = "Firewall password enabled. It will lock automatically when you leave the app."
+    }
+
+    fun changeFirewallPassword(currentPassword: String, newPassword: String) {
+        if (!securityManager.verifyFirewallPassword(currentPassword)) {
+            _securityState.update {
+                it.copy(passwordDialogError = "Current password is incorrect.")
+            }
+            return
+        }
+        if (newPassword.length < SecurityManager.MIN_FIREWALL_PASSWORD_LENGTH) {
+            _securityState.update {
+                it.copy(passwordDialogError = "New password must be at least ${SecurityManager.MIN_FIREWALL_PASSWORD_LENGTH} characters.")
+            }
+            return
+        }
+        securityManager.setFirewallPassword(newPassword)
+        _securityState.update {
+            it.copy(
+                hasFirewallPassword = true,
+                isFirewallLocked = false,
+                showManagePasswordDialog = false,
+                passwordDialogError = null,
+            )
+        }
+        AppNetworkVpnService.refreshNotificationIfRunning(getApplication())
+        bannerMessageFlow.value = "Firewall password updated."
+    }
+
+    fun removeFirewallPassword(currentPassword: String) {
+        if (!securityManager.verifyFirewallPassword(currentPassword)) {
+            _securityState.update {
+                it.copy(passwordDialogError = "Current password is incorrect.")
+            }
+            return
+        }
+        securityManager.clearFirewallPassword()
+        pendingProtectedAction = null
+        _securityState.update {
+            it.copy(
+                hasFirewallPassword = false,
+                isFirewallLocked = false,
+                showManagePasswordDialog = false,
+                showUnlockDialog = false,
+                passwordDialogError = null,
+                unlockError = null,
+            )
+        }
+        AppNetworkVpnService.refreshNotificationIfRunning(getApplication())
+        bannerMessageFlow.value = "Firewall password removed."
+    }
+
+    fun onToggleWhitelistMode(enabled: Boolean) {
+        runProtectedAction {
+            isWhitelistModeFlow.value = enabled
+            prefs.edit().putBoolean(KEY_WHITELIST_MODE, enabled).apply()
+            bannerMessageFlow.value = if (enabled) {
+                "Whitelist mode selected — allow only the apps you turn green."
+            } else {
+                "Blacklist mode selected — block only the apps you turn red."
+            }
         }
     }
 
@@ -281,19 +471,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleLan(item: AppNetworkItem) {
-        updateFlags(item, item.flags.copy(allowLan = !item.allowLan))
+        runProtectedAction {
+            updateFlags(item, item.flags.copy(allowLan = !item.allowLan))
+        }
     }
 
     fun toggleWifi(item: AppNetworkItem) {
-        updateFlags(item, item.flags.copy(allowWifi = !item.allowWifi))
+        runProtectedAction {
+            updateFlags(item, item.flags.copy(allowWifi = !item.allowWifi))
+        }
     }
 
     fun toggleData(item: AppNetworkItem) {
-        updateFlags(item, item.flags.copy(allowData = !item.allowData))
+        runProtectedAction {
+            updateFlags(item, item.flags.copy(allowData = !item.allowData))
+        }
     }
 
     fun toggleBypassVpn(item: AppNetworkItem) {
-        updateFlags(item, item.flags.copy(bypassVpn = !item.bypassVpn))
+        runProtectedAction {
+            updateFlags(item, item.flags.copy(bypassVpn = !item.bypassVpn))
+        }
     }
 
     private fun updateFlags(item: AppNetworkItem, newFlags: FirewallRuleFlags) {
@@ -306,20 +504,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAppNetworkMode(app: InstalledAppInfo, mode: NetworkMode) {
-        viewModelScope.launch {
-            rulesRepository.setGroupMode(app, mode)
-            if (!VpnStatusManager.state.value.isRunning && mode != NetworkMode.AUTO) {
-                bannerMessageFlow.value = "Rule saved for ${app.appName}. Tap Activate to enforce."
+        runProtectedAction {
+            viewModelScope.launch {
+                rulesRepository.setGroupMode(app, mode)
+                if (!VpnStatusManager.state.value.isRunning && mode != NetworkMode.AUTO) {
+                    bannerMessageFlow.value = "Rule saved for ${app.appName}. Tap Activate to enforce."
+                }
             }
         }
     }
 
     fun applyPreset(preset: RoutingPreset) {
-        viewModelScope.launch {
-            val count = rulesRepository.applyPreset(preset, installedAppsFlow.value)
-            bannerMessageFlow.value = when (preset) {
-                RoutingPreset.RESET_AUTO -> "All apps and UID groups restored to default Allow."
-                else -> "${preset.title} applied to $count apps/UID groups."
+        runProtectedAction {
+            viewModelScope.launch {
+                val count = rulesRepository.applyPreset(preset, installedAppsFlow.value)
+                bannerMessageFlow.value = when (preset) {
+                    RoutingPreset.RESET_AUTO -> "All apps and UID groups restored to default Allow."
+                    else -> "${preset.title} applied to $count apps/UID groups."
+                }
             }
         }
     }
@@ -329,8 +531,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearTrafficLogs() {
-        viewModelScope.launch {
-            rulesRepository.clearTrafficEvents()
+        runProtectedAction {
+            viewModelScope.launch {
+                rulesRepository.clearTrafficEvents()
+            }
         }
     }
 
@@ -344,7 +548,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopVpnRouter() {
-        AppNetworkVpnService.stopService(getApplication())
+        runProtectedAction {
+            AppNetworkVpnService.stopService(getApplication())
+        }
     }
 
     fun launchTargetApp(packageName: String) {
