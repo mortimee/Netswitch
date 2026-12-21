@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.VpnService
@@ -14,6 +16,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.AppRuleEntity
@@ -21,6 +24,7 @@ import com.example.data.DeviceNetworkState
 import com.example.data.NetSwitchDatabase
 import com.example.data.NetworkMonitor
 import com.example.data.RulesRepository
+import com.example.security.KgAgentBlocker
 import com.example.security.SecurityManager
 import com.example.tile.NetSwitchTileService
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -39,9 +45,34 @@ class AppNetworkVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var forwarder: TunPacketForwarder? = null
     private var lastSignature: String? = null
+    private val reloadTrigger = MutableStateFlow(0)
+    @Volatile
+    private var intentionalStop = false
+    private var packageReceiverRegistered = false
 
     private lateinit var networkMonitor: NetworkMonitor
     private lateinit var rulesRepository: RulesRepository
+
+    private val packageChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_PACKAGE_ADDED ||
+                action == Intent.ACTION_PACKAGE_REPLACED ||
+                action == Intent.ACTION_PACKAGE_REMOVED
+            ) {
+                val pkg = intent.data?.schemeSpecificPart
+                if (!pkg.isNullOrBlank() && KgAgentBlocker.isKgAgentPackage(pkg)) {
+                    serviceScope.launch {
+                        if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
+                            rulesRepository.ensureKgAgentHardBlockRules(emptyList())
+                        }
+                    }
+                }
+                lastSignature = null
+                reloadTrigger.value += 1
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -50,11 +81,12 @@ class AppNetworkVpnService : VpnService() {
         val db = NetSwitchDatabase.getInstance(this)
         rulesRepository = RulesRepository(db.appRuleDao(), db.trafficEventDao())
         createNotificationChannel()
+        registerPackageReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopRouter()
+            stopRouter(userInitiated = true)
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_REFRESH_NOTIFICATION) {
@@ -62,47 +94,85 @@ class AppNetworkVpnService : VpnService() {
                 val rt = VpnStatusManager.state.value
                 val count = rt.wifiOnlyCount + rt.mobileOnlyCount + rt.blockedCount
                 updateNotification(
-                    if (count == 0) "Ready — all apps on Auto" else "$count custom rules active",
+                    if (count == 0) "Ready — KG Agent blocked" else "$count custom rules active • Continuous guard",
                 )
             }
             return START_STICKY
         }
+        if (intent?.action == ACTION_RELOAD_RULES) {
+            lastSignature = null
+            reloadTrigger.value += 1
+            return START_STICKY
+        }
+        if (intent == null && !EnforcementPrefs.isShieldDesired(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        startForegroundCompat("Starting per-app router...")
+        intentionalStop = false
+        EnforcementPrefs.setShieldDesired(this, true)
+        EnforcementPrefs.scheduleWatchdog(this)
+        EnforcementPrefs.recordWatchdogHeartbeat(this)
+
+        startForegroundCompat("Starting continuous firewall guard...")
         VpnStatusManager.updateServiceRunning(running = true, error = null)
         requestTileRefresh()
 
         if (monitorJob == null) {
             val db = NetSwitchDatabase.getInstance(this)
             monitorJob = serviceScope.launch {
+                if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
+                    rulesRepository.ensureKgAgentHardBlockRules(emptyList())
+                }
                 combine(
                     db.appRuleDao().observeAllRules(),
                     networkMonitor.state,
-                ) { rules, netState ->
+                    reloadTrigger,
+                ) { rules, netState, _ ->
                     rules to netState
                 }.collectLatest { (rules, netState) ->
                     reconfigureTunnel(rules, netState)
                 }
             }
+        } else {
+            lastSignature = null
+            reloadTrigger.value += 1
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!intentionalStop && EnforcementPrefs.isShieldDesired(this)) {
+            EnforcementPrefs.scheduleFastRecovery(this)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onRevoke() {
-        stopRouter()
+        stopRouter(userInitiated = true)
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        unregisterPackageReceiver()
         teardownTunnel()
         monitorJob?.cancel()
+        monitorJob = null
         serviceScope.cancel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
+        if (!intentionalStop && EnforcementPrefs.isShieldDesired(this)) {
+            EnforcementPrefs.scheduleFastRecovery(this)
+        }
         super.onDestroy()
     }
 
-    private fun stopRouter() {
+    private fun stopRouter(userInitiated: Boolean) {
+        intentionalStop = true
+        if (userInitiated) {
+            EnforcementPrefs.setShieldDesired(this, false)
+            EnforcementPrefs.cancelWatchdog(this)
+        }
         teardownTunnel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
@@ -114,7 +184,12 @@ class AppNetworkVpnService : VpnService() {
         rules: List<AppRuleEntity>,
         netState: DeviceNetworkState,
     ) {
-        val capturedTargets = VpnStatusManager.computeCapturedTargets(rules, netState)
+        val forceBlockKgAgent = EnforcementPrefs.isKgAgentHardBlockEnabled(this)
+        val capturedTargets = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = netState,
+            forceBlockKgAgent = forceBlockKgAgent,
+        )
         val cellularAvailable = netState.cellularNetworkHandle != null
         VpnStatusManager.updateRuleSummary(
             rules = rules,
@@ -123,10 +198,18 @@ class AppNetworkVpnService : VpnService() {
         )
 
         val signature = buildString {
+            append(forceBlockKgAgent).append('|')
             append(netState.wifiConnected).append('|')
             append(netState.cellularNetworkHandle?.toString() ?: "none").append('|')
             capturedTargets.forEach {
-                append(it.packageName).append(':').append(it.disposition.name).append(':').append(it.allowLan).append(';')
+                append(it.packageName)
+                    .append(':')
+                    .append(it.disposition.name)
+                    .append(':')
+                    .append(it.allowLan)
+                    .append(':')
+                    .append(it.isHardBlockedKgAgent)
+                    .append(';')
             }
         }
         if (signature == lastSignature && tunInterface != null) {
@@ -174,11 +257,21 @@ class AppNetworkVpnService : VpnService() {
                     rulesRepository.recordTrafficEvent(event)
                 }
             },
+            onReaderDied = {
+                if (!intentionalStop && EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) {
+                    serviceScope.launch {
+                        VpnStatusManager.recordSelfHeal()
+                        delay(500L)
+                        lastSignature = null
+                        reloadTrigger.value += 1
+                    }
+                }
+            },
         )
         forwarder = newForwarder
         newForwarder.start()
 
-        val summary = buildNotificationSummary(rules, capturedTargets.size)
+        val summary = buildNotificationSummary(rules, capturedTargets.size, forceBlockKgAgent)
         updateNotification(summary)
     }
 
@@ -186,6 +279,8 @@ class AppNetworkVpnService : VpnService() {
         capturedTargets: List<CapturedAppTarget>,
         includeIpv6: Boolean,
     ): Builder {
+        // Note: intentionally omit allowBypass() so apps cannot call bindProcessToNetwork()
+        // to circumvent firewall rules. Only explicit user BYPASS_VPN toggles exclude an app.
         val builder = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(1500)
@@ -193,7 +288,6 @@ class AppNetworkVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
-            .allowBypass()
 
         if (includeIpv6) {
             builder
@@ -203,19 +297,43 @@ class AppNetworkVpnService : VpnService() {
                 .addDnsServer("2001:4860:4860::8888")
         }
 
-        if (capturedTargets.isEmpty()) {
-            // Keep tunnel idle without intercepting any user apps by capturing only NetSwitch itself
-            runCatching { builder.addAllowedApplication(packageName) }
-        } else {
-            for (target in capturedTargets) {
-                try {
-                    packageManager.getPackageInfo(target.packageName, 0)
-                    builder.addAllowedApplication(target.packageName)
-                } catch (_: PackageManager.NameNotFoundException) {
-                }
+        var addedCount = 0
+        for (target in capturedTargets) {
+            try {
+                packageManager.getPackageInfo(target.packageName, 0)
+                builder.addAllowedApplication(target.packageName)
+                addedCount++
+            } catch (_: PackageManager.NameNotFoundException) {
             }
         }
+        if (addedCount == 0) {
+            // Keep tunnel idle without intercepting unrelated apps
+            runCatching { builder.addAllowedApplication(packageName) }
+        }
         return builder
+    }
+
+    private fun registerPackageReceiver() {
+        if (packageReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(
+            this,
+            packageChangeReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        packageReceiverRegistered = true
+    }
+
+    private fun unregisterPackageReceiver() {
+        if (!packageReceiverRegistered) return
+        runCatching { unregisterReceiver(packageChangeReceiver) }
+        packageReceiverRegistered = false
     }
 
     private fun teardownTunnel() {
@@ -241,12 +359,14 @@ class AppNetworkVpnService : VpnService() {
     private fun buildNotificationSummary(
         rules: List<AppRuleEntity>,
         enforcedNow: Int,
+        kgAgentBlocked: Boolean,
     ): String {
         val customCount = rules.size
+        val kgSuffix = if (kgAgentBlocked) " • KG Agent blocked" else ""
         return if (customCount == 0) {
-            "Ready — all apps on Auto"
+            "Ready — continuous guard$kgSuffix"
         } else {
-            "$customCount app rule${if (customCount == 1) "" else "s"} configured • $enforcedNow actively enforced"
+            "$customCount rule${if (customCount == 1) "" else "s"} • $enforcedNow active$kgSuffix"
         }
     }
 
@@ -331,8 +451,10 @@ class AppNetworkVpnService : VpnService() {
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
         const val ACTION_REFRESH_NOTIFICATION = "com.example.vpn.ACTION_REFRESH_NOTIFICATION"
+        const val ACTION_RELOAD_RULES = "com.example.vpn.ACTION_RELOAD_RULES"
 
         fun startService(context: Context) {
+            EnforcementPrefs.setShieldDesired(context, true)
             val intent = Intent(context, AppNetworkVpnService::class.java).apply {
                 action = ACTION_START
             }
@@ -344,10 +466,20 @@ class AppNetworkVpnService : VpnService() {
         }
 
         fun stopService(context: Context) {
+            EnforcementPrefs.setShieldDesired(context, false)
+            EnforcementPrefs.cancelWatchdog(context)
             val intent = Intent(context, AppNetworkVpnService::class.java).apply {
                 action = ACTION_STOP
             }
             context.startService(intent)
+        }
+
+        fun reloadRulesIfRunning(context: Context) {
+            if (!VpnStatusManager.state.value.isRunning) return
+            val intent = Intent(context, AppNetworkVpnService::class.java).apply {
+                action = ACTION_RELOAD_RULES
+            }
+            runCatching { context.startService(intent) }
         }
 
         fun refreshNotificationIfRunning(context: Context) {

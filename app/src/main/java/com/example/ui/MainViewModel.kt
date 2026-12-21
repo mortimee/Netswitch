@@ -16,10 +16,13 @@ import com.example.data.NetworkMonitor
 import com.example.data.RoutingPreset
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
+import com.example.security.KgAgentBlocker
 import com.example.security.SecurityManager
 import com.example.vpn.AppNetworkVpnService
+import com.example.vpn.EnforcementPrefs
 import com.example.vpn.VpnRuntimeState
 import com.example.vpn.VpnStatusManager
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -27,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class AppFilterTab(val label: String) {
@@ -54,6 +58,7 @@ data class AppNetworkItem(
     val allowWifi: Boolean = true,
     val allowData: Boolean = true,
     val bypassVpn: Boolean = false,
+    val isKgAgentHardBlocked: Boolean = false,
     val effectiveStatusText: String = "",
     val matchedMemberHint: String? = null,
 ) {
@@ -68,6 +73,7 @@ data class AppNetworkItem(
 
 data class AppsUiState(
     val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
     val apps: List<AppNetworkItem> = emptyList(),
     val totalInstalledCount: Int = 0,
     val totalPackageCount: Int = 0,
@@ -79,6 +85,10 @@ data class AppsUiState(
     val mobileOnlyCount: Int = 0,
     val blockedCount: Int = 0,
     val bypassCount: Int = 0,
+    val detectedKgAgentCount: Int = 0,
+    val kgAgentHardBlockEnabled: Boolean = true,
+    val autoRestartOnBootEnabled: Boolean = true,
+    val isIgnoringBatteryOptimizations: Boolean = false,
     val isWhitelistMode: Boolean = false,
     val showSystemApps: Boolean = true,
     val searchQuery: String = "",
@@ -123,12 +133,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val installedAppsFlow = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val isLoadingFlow = MutableStateFlow(true)
+    private val isRefreshingFlow = MutableStateFlow(false)
     private val searchQueryFlow = MutableStateFlow("")
     private val selectedFilterFlow = MutableStateFlow(AppFilterTab.ALL)
     private val sortOrderFlow = MutableStateFlow(AppSortOrder.RULE_PRIORITY)
     private val isWhitelistModeFlow = MutableStateFlow(prefs.getBoolean(KEY_WHITELIST_MODE, false))
     private val showSystemAppsFlow = MutableStateFlow(prefs.getBoolean(KEY_SHOW_SYSTEM, true))
     private val bannerMessageFlow = MutableStateFlow<String?>(null)
+    private val kgAgentHardBlockFlow = MutableStateFlow(EnforcementPrefs.isKgAgentHardBlockEnabled(application))
+    private val autoRestartBootFlow = MutableStateFlow(EnforcementPrefs.isAutoRestartOnBootEnabled(application))
+    private val batteryUnrestrictedFlow = MutableStateFlow(EnforcementPrefs.isIgnoringBatteryOptimizations(application))
+
+    private data class EnforcementUiParams(
+        val kgHardBlock: Boolean,
+        val autoRestartBoot: Boolean,
+        val batteryUnrestricted: Boolean,
+        val isRefreshing: Boolean,
+    )
+
+    private val enforcementParamsFlow = combine(
+        kgAgentHardBlockFlow,
+        autoRestartBootFlow,
+        batteryUnrestrictedFlow,
+        isRefreshingFlow,
+    ) { kgHardBlock, autoBoot, batteryOk, refreshing ->
+        EnforcementUiParams(kgHardBlock, autoBoot, batteryOk, refreshing)
+    }
 
     private data class FilterParams(
         val query: String,
@@ -137,16 +167,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isWhitelist: Boolean,
         val showSystem: Boolean,
         val banner: String?,
+        val enforcement: EnforcementUiParams,
     )
 
     private val filterParamsFlow = combine(
         searchQueryFlow,
         selectedFilterFlow,
         sortOrderFlow,
-        isWhitelistModeFlow,
-        combine(showSystemAppsFlow, bannerMessageFlow) { showSys, banner -> showSys to banner },
-    ) { query, filter, sort, isWhitelist, (showSys, banner) ->
-        FilterParams(query, filter, sort, isWhitelist, showSys, banner)
+        combine(isWhitelistModeFlow, showSystemAppsFlow, bannerMessageFlow) { wl, sys, banner ->
+            Triple(wl, sys, banner)
+        },
+        enforcementParamsFlow,
+    ) { query, filter, sort, (wl, sys, banner), enforcement ->
+        FilterParams(query, filter, sort, wl, sys, banner, enforcement)
     }
 
     val uiState: StateFlow<AppsUiState> = combine(
@@ -157,16 +190,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         combine(networkMonitor.state, VpnStatusManager.state) { net, vpn -> net to vpn },
     ) { loading, installed, ruleEntities, params, (netState, vpnState) ->
         val queryTrimmed = params.query.trim()
+        val kgHardBlockOn = params.enforcement.kgHardBlock
+
         val items = installed.map { app ->
             val entity = app.allPackageNames.asSequence()
                 .mapNotNull { ruleEntities[it] }
                 .firstOrNull()
 
-            val allowLan = entity?.allowLan ?: true
-            val allowWifi = entity?.allowWifi ?: true
-            val allowData = entity?.allowData ?: true
-            val bypassVpn = entity?.bypassVpn ?: false
-            val mode = entity?.networkMode ?: NetworkMode.AUTO
+            val isKgEntry = KgAgentBlocker.isKgAgent(app.packageName, app.appName) ||
+                app.memberPackages.any { KgAgentBlocker.isKgAgent(it.packageName, it.appName) }
+            val hardBlockedKg = kgHardBlockOn && isKgEntry
+
+            val allowLan = if (hardBlockedKg) false else (entity?.allowLan ?: true)
+            val allowWifi = if (hardBlockedKg) false else (entity?.allowWifi ?: true)
+            val allowData = if (hardBlockedKg) false else (entity?.allowData ?: true)
+            val bypassVpn = if (hardBlockedKg) false else (entity?.bypassVpn ?: false)
+            val mode = if (hardBlockedKg) NetworkMode.BLOCKED else (entity?.networkMode ?: NetworkMode.AUTO)
 
             val matchedHint = if (queryTrimmed.isNotEmpty() && app.isSharedUidGroup) {
                 app.memberPackages.firstOrNull { member ->
@@ -184,7 +223,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 allowWifi = allowWifi,
                 allowData = allowData,
                 bypassVpn = bypassVpn,
-                effectiveStatusText = resolveEffectiveStatus(mode, allowLan, bypassVpn, netState, vpnState.isRunning),
+                isKgAgentHardBlocked = hardBlockedKg,
+                effectiveStatusText = if (hardBlockedKg) {
+                    "Hard-Blocked • No Data / Wi-Fi / LAN"
+                } else {
+                    resolveEffectiveStatus(mode, allowLan, bypassVpn, netState, vpnState.isRunning)
+                },
                 matchedMemberHint = matchedHint,
             )
         }
@@ -198,9 +242,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val blockedCount = items.count { !it.bypassVpn && !it.allowWifi && !it.allowData }
         val bypassCount = items.count { it.bypassVpn }
         val customCount = items.count { !it.flags.isDefaultAllowAll() }
+        val detectedKgCount = items.count {
+            KgAgentBlocker.isKgAgent(it.info.packageName, it.info.appName) ||
+                it.info.memberPackages.any { m -> KgAgentBlocker.isKgAgent(m.packageName, m.appName) }
+        }
 
         val filtered = items.filter { item ->
-            val matchesSystem = params.showSystem || !item.info.isSystemApp
+            val matchesSystem = params.showSystem || !item.info.isSystemApp || item.isKgAgentHardBlocked
             val matchesQuery = queryTrimmed.isEmpty() ||
                 item.info.appName.contains(queryTrimmed, ignoreCase = true) ||
                 item.info.packageName.contains(queryTrimmed, ignoreCase = true) ||
@@ -224,9 +272,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             matchesSystem && matchesQuery && matchesTab
         }
 
-        // Always keep special Kernel/System rows pinned at the top like InviZible Pro
+        // Pin Kernel/System entries, then hard-blocked KG Agent entries at top for instant visibility
         val sorted = filtered.sortedWith(
             compareBy<AppNetworkItem> { !it.info.isSpecialKernelEntry }
+                .thenBy { !it.isKgAgentHardBlocked }
                 .thenBy { if (it.info.isSpecialKernelEntry) it.info.uid else Int.MAX_VALUE }
                 .thenBy { it.info.isSystemApp }
                 .thenBy { it.info.appName.lowercase() },
@@ -234,6 +283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         AppsUiState(
             isLoading = loading,
+            isRefreshing = params.enforcement.isRefreshing,
             apps = sorted,
             totalInstalledCount = items.size,
             totalPackageCount = totalPkgCount,
@@ -245,6 +295,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             mobileOnlyCount = mobileCount,
             blockedCount = blockedCount,
             bypassCount = bypassCount,
+            detectedKgAgentCount = detectedKgCount,
+            kgAgentHardBlockEnabled = params.enforcement.kgHardBlock,
+            autoRestartOnBootEnabled = params.enforcement.autoRestartBoot,
+            isIgnoringBatteryOptimizations = params.enforcement.batteryUnrestricted,
             isWhitelistMode = params.isWhitelist,
             showSystemApps = params.showSystem,
             searchQuery = params.query,
@@ -267,16 +321,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             initialValue = emptyList(),
         )
 
+    private var liveRefreshJob: kotlinx.coroutines.Job? = null
+
     init {
         networkMonitor.start()
         refreshInstalledApps()
     }
 
-    fun refreshInstalledApps() {
+    fun startLiveStatsPolling() {
+        if (liveRefreshJob?.isActive == true) return
+        liveRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1_500L)
+                val current = installedAppsFlow.value
+                if (current.isNotEmpty()) {
+                    val updated = appsRepository.refreshTrafficStats(current)
+                    if (updated !== current) {
+                        installedAppsFlow.value = updated
+                    }
+                }
+                batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
+            }
+        }
+    }
+
+    fun stopLiveStatsPolling() {
+        liveRefreshJob?.cancel()
+        liveRefreshJob = null
+    }
+
+    fun refreshBatteryOptimizationState() {
+        batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
+    }
+
+    fun refreshInstalledApps(isPullRefresh: Boolean = false) {
         viewModelScope.launch {
-            isLoadingFlow.value = true
-            installedAppsFlow.value = appsRepository.loadInstalledApps()
+            if (isPullRefresh) {
+                isRefreshingFlow.value = true
+            } else {
+                isLoadingFlow.value = true
+            }
+            val loaded = appsRepository.loadInstalledApps()
+            installedAppsFlow.value = loaded
+            if (EnforcementPrefs.isKgAgentHardBlockEnabled(getApplication())) {
+                rulesRepository.ensureKgAgentHardBlockRules(loaded)
+                AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            }
+            batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
             isLoadingFlow.value = false
+            isRefreshingFlow.value = false
         }
     }
 
@@ -470,28 +563,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit().putBoolean(KEY_SHOW_SYSTEM, next).apply()
     }
 
+    fun toggleKgAgentHardBlock(enabled: Boolean) {
+        runProtectedAction {
+            EnforcementPrefs.setKgAgentHardBlockEnabled(getApplication(), enabled)
+            kgAgentHardBlockFlow.value = enabled
+            viewModelScope.launch {
+                if (enabled) {
+                    rulesRepository.ensureKgAgentHardBlockRules(installedAppsFlow.value)
+                    bannerMessageFlow.value = "KG Agent hard-block enabled on Wi-Fi, Mobile Data, LAN & VPN bypass."
+                } else {
+                    bannerMessageFlow.value = "KG Agent hard-block disabled."
+                }
+                AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            }
+        }
+    }
+
+    fun toggleAutoRestartOnBoot(enabled: Boolean) {
+        runProtectedAction {
+            EnforcementPrefs.setAutoRestartOnBootEnabled(getApplication(), enabled)
+            autoRestartBootFlow.value = enabled
+            bannerMessageFlow.value = if (enabled) {
+                "Auto-resume on boot and app update enabled."
+            } else {
+                "Auto-resume on boot disabled."
+            }
+        }
+    }
+
     fun toggleLan(item: AppNetworkItem) {
+        if (guardKgAgentHardBlock(item)) return
         runProtectedAction {
             updateFlags(item, item.flags.copy(allowLan = !item.allowLan))
         }
     }
 
     fun toggleWifi(item: AppNetworkItem) {
+        if (guardKgAgentHardBlock(item)) return
         runProtectedAction {
             updateFlags(item, item.flags.copy(allowWifi = !item.allowWifi))
         }
     }
 
     fun toggleData(item: AppNetworkItem) {
+        if (guardKgAgentHardBlock(item)) return
         runProtectedAction {
             updateFlags(item, item.flags.copy(allowData = !item.allowData))
         }
     }
 
     fun toggleBypassVpn(item: AppNetworkItem) {
+        if (guardKgAgentHardBlock(item)) return
         runProtectedAction {
             updateFlags(item, item.flags.copy(bypassVpn = !item.bypassVpn))
         }
+    }
+
+    private fun guardKgAgentHardBlock(item: AppNetworkItem): Boolean {
+        if (item.isKgAgentHardBlocked) {
+            bannerMessageFlow.value = "KG Agent is hard-blocked on all networks. Manage this in Profiles."
+            return true
+        }
+        return false
     }
 
     private fun updateFlags(item: AppNetworkItem, newFlags: FirewallRuleFlags) {
@@ -504,6 +637,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAppNetworkMode(app: InstalledAppInfo, mode: NetworkMode) {
+        val isKg = KgAgentBlocker.isKgAgent(app.packageName, app.appName) ||
+            app.memberPackages.any { KgAgentBlocker.isKgAgent(it.packageName, it.appName) }
+        if (kgAgentHardBlockFlow.value && isKg) {
+            bannerMessageFlow.value = "KG Agent is hard-blocked on all networks. Manage this in Profiles."
+            return
+        }
         runProtectedAction {
             viewModelScope.launch {
                 rulesRepository.setGroupMode(app, mode)
@@ -517,9 +656,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun applyPreset(preset: RoutingPreset) {
         runProtectedAction {
             viewModelScope.launch {
-                val count = rulesRepository.applyPreset(preset, installedAppsFlow.value)
+                val preserveKg = kgAgentHardBlockFlow.value
+                val count = rulesRepository.applyPreset(
+                    preset = preset,
+                    apps = installedAppsFlow.value,
+                    preserveKgAgentBlock = preserveKg,
+                )
+                AppNetworkVpnService.reloadRulesIfRunning(getApplication())
                 bannerMessageFlow.value = when (preset) {
-                    RoutingPreset.RESET_AUTO -> "All apps and UID groups restored to default Allow."
+                    RoutingPreset.RESET_AUTO -> if (preserveKg) {
+                        "All apps restored to Auto (KG Agent stays hard-blocked)."
+                    } else {
+                        "All apps and UID groups restored to default Allow."
+                    }
                     else -> "${preset.title} applied to $count apps/UID groups."
                 }
             }

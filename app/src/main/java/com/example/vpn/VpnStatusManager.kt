@@ -3,6 +3,7 @@ package com.example.vpn
 import com.example.data.AppRuleEntity
 import com.example.data.DeviceNetworkState
 import com.example.data.NetworkMode
+import com.example.security.KgAgentBlocker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,7 @@ data class CapturedAppTarget(
     val mode: NetworkMode,
     val disposition: CaptureDisposition,
     val allowLan: Boolean = true,
+    val isHardBlockedKgAgent: Boolean = false,
 )
 
 data class VpnRuntimeState(
@@ -30,8 +32,11 @@ data class VpnRuntimeState(
     val blockedCount: Int = 0,
     val capturedAppsCount: Int = 0,
     val packetsBlocked: Long = 0L,
+    val kgAgentPacketsBlocked: Long = 0L,
     val bytesRoutedMobile: Long = 0L,
     val cellularBoundAvailable: Boolean = false,
+    val lastHealTimestampMs: Long = 0L,
+    val activeDisplayHz: Float = 60f,
     val lastError: String? = null,
 )
 
@@ -49,6 +54,16 @@ object VpnStatusManager {
                 lastError = error,
             )
         }
+    }
+
+    fun updateDisplayRefreshRate(hz: Float) {
+        if (hz > 0f) {
+            _state.update { it.copy(activeDisplayHz = hz) }
+        }
+    }
+
+    fun recordSelfHeal(timestampMs: Long = System.currentTimeMillis()) {
+        _state.update { it.copy(lastHealTimestampMs = timestampMs) }
     }
 
     fun updateRuleSummary(
@@ -70,8 +85,13 @@ object VpnStatusManager {
         }
     }
 
-    fun incrementBlockedPacket() {
-        _state.update { it.copy(packetsBlocked = it.packetsBlocked + 1L) }
+    fun incrementBlockedPacket(isKgAgent: Boolean = false) {
+        _state.update {
+            it.copy(
+                packetsBlocked = it.packetsBlocked + 1L,
+                kgAgentPacketsBlocked = if (isKgAgent) it.kgAgentPacketsBlocked + 1L else it.kgAgentPacketsBlocked,
+            )
+        }
     }
 
     fun addMobileRoutedBytes(bytes: Long) {
@@ -82,15 +102,35 @@ object VpnStatusManager {
     fun computeCapturedTargets(
         rules: List<AppRuleEntity>,
         networkState: DeviceNetworkState,
+        forceBlockKgAgent: Boolean = true,
     ): List<CapturedAppTarget> {
         val targets = mutableListOf<CapturedAppTarget>()
+        val seenPackages = HashSet<String>()
+
         for (rule in rules) {
-            // Explicit VPN bypass always stays outside the tunnel
+            val isKg = forceBlockKgAgent && KgAgentBlocker.isKgAgent(rule.packageName, rule.appName)
+            if (isKg) {
+                if (seenPackages.add(rule.packageName)) {
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = rule.packageName,
+                            appName = rule.appName.ifBlank { KgAgentBlocker.displayNameFor(rule.packageName) },
+                            mode = NetworkMode.BLOCKED,
+                            disposition = CaptureDisposition.BLOCK_OFFLINE,
+                            allowLan = false,
+                            isHardBlockedKgAgent = true,
+                        ),
+                    )
+                }
+                continue
+            }
+
+            // Explicit VPN bypass always stays outside the tunnel (except hard-blocked KG Agent)
             if (rule.bypassVpn) continue
 
             when (rule.networkMode) {
                 NetworkMode.AUTO -> {
-                    if (!rule.allowLan) {
+                    if (!rule.allowLan && seenPackages.add(rule.packageName)) {
                         targets.add(
                             CapturedAppTarget(
                                 packageName = rule.packageName,
@@ -103,18 +143,20 @@ object VpnStatusManager {
                     }
                 }
                 NetworkMode.BLOCKED -> {
-                    targets.add(
-                        CapturedAppTarget(
-                            packageName = rule.packageName,
-                            appName = rule.appName,
-                            mode = NetworkMode.BLOCKED,
-                            disposition = CaptureDisposition.BLOCK_OFFLINE,
-                            allowLan = rule.allowLan,
-                        ),
-                    )
+                    if (seenPackages.add(rule.packageName)) {
+                        targets.add(
+                            CapturedAppTarget(
+                                packageName = rule.packageName,
+                                appName = rule.appName,
+                                mode = NetworkMode.BLOCKED,
+                                disposition = CaptureDisposition.BLOCK_OFFLINE,
+                                allowLan = rule.allowLan,
+                            ),
+                        )
+                    }
                 }
                 NetworkMode.WIFI_ONLY -> {
-                    if (!networkState.wifiConnected) {
+                    if (!networkState.wifiConnected && seenPackages.add(rule.packageName)) {
                         targets.add(
                             CapturedAppTarget(
                                 packageName = rule.packageName,
@@ -124,7 +166,7 @@ object VpnStatusManager {
                                 allowLan = rule.allowLan,
                             ),
                         )
-                    } else if (!rule.allowLan) {
+                    } else if (!rule.allowLan && seenPackages.add(rule.packageName)) {
                         targets.add(
                             CapturedAppTarget(
                                 packageName = rule.packageName,
@@ -139,43 +181,68 @@ object VpnStatusManager {
                 NetworkMode.MOBILE_ONLY -> {
                     when {
                         networkState.wifiConnected && networkState.cellularNetworkHandle != null -> {
-                            targets.add(
-                                CapturedAppTarget(
-                                    packageName = rule.packageName,
-                                    appName = rule.appName,
-                                    mode = NetworkMode.MOBILE_ONLY,
-                                    disposition = CaptureDisposition.FORWARD_CELLULAR,
-                                    allowLan = rule.allowLan,
-                                ),
-                            )
+                            if (seenPackages.add(rule.packageName)) {
+                                targets.add(
+                                    CapturedAppTarget(
+                                        packageName = rule.packageName,
+                                        appName = rule.appName,
+                                        mode = NetworkMode.MOBILE_ONLY,
+                                        disposition = CaptureDisposition.FORWARD_CELLULAR,
+                                        allowLan = rule.allowLan,
+                                    ),
+                                )
+                            }
                         }
                         networkState.cellularNetworkHandle == null && !networkState.mobileConnected -> {
-                            targets.add(
-                                CapturedAppTarget(
-                                    packageName = rule.packageName,
-                                    appName = rule.appName,
-                                    mode = NetworkMode.MOBILE_ONLY,
-                                    disposition = CaptureDisposition.BLOCK_WRONG_NETWORK,
-                                    allowLan = rule.allowLan,
-                                ),
-                            )
+                            if (seenPackages.add(rule.packageName)) {
+                                targets.add(
+                                    CapturedAppTarget(
+                                        packageName = rule.packageName,
+                                        appName = rule.appName,
+                                        mode = NetworkMode.MOBILE_ONLY,
+                                        disposition = CaptureDisposition.BLOCK_WRONG_NETWORK,
+                                        allowLan = rule.allowLan,
+                                    ),
+                                )
+                            }
                         }
                         !rule.allowLan -> {
-                            targets.add(
-                                CapturedAppTarget(
-                                    packageName = rule.packageName,
-                                    appName = rule.appName,
-                                    mode = NetworkMode.MOBILE_ONLY,
-                                    disposition = CaptureDisposition.BLOCK_LAN_ONLY,
-                                    allowLan = false,
-                                ),
-                            )
+                            if (seenPackages.add(rule.packageName)) {
+                                targets.add(
+                                    CapturedAppTarget(
+                                        packageName = rule.packageName,
+                                        appName = rule.appName,
+                                        mode = NetworkMode.MOBILE_ONLY,
+                                        disposition = CaptureDisposition.BLOCK_LAN_ONLY,
+                                        allowLan = false,
+                                    ),
+                                )
+                            }
                         }
                         else -> Unit
                     }
                 }
             }
         }
+
+        // Always inject canonical KG Agent packages even if DB rules were cleared or not yet seeded
+        if (forceBlockKgAgent) {
+            for (pkg in KgAgentBlocker.CANONICAL_PACKAGES) {
+                if (seenPackages.add(pkg)) {
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = pkg,
+                            appName = KgAgentBlocker.displayNameFor(pkg),
+                            mode = NetworkMode.BLOCKED,
+                            disposition = CaptureDisposition.BLOCK_OFFLINE,
+                            allowLan = false,
+                            isHardBlockedKgAgent = true,
+                        ),
+                    )
+                }
+            }
+        }
+
         return targets
     }
 }

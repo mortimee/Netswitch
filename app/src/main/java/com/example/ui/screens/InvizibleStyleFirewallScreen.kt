@@ -52,7 +52,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +83,7 @@ import com.example.ui.components.AppDetailBottomSheet
 import com.example.ui.components.AppIconThumbnail
 import com.example.ui.theme.LocalNetSwitchColors
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InvizibleStyleFirewallScreen(
     uiState: AppsUiState,
@@ -96,6 +99,7 @@ fun InvizibleStyleFirewallScreen(
     onToggleData: (AppNetworkItem) -> Unit,
     onToggleBypassVpn: (AppNetworkItem) -> Unit,
     onSetAppMode: (AppNetworkItem, NetworkMode) -> Unit,
+    onRefresh: () -> Unit,
     onLaunchApp: (String) -> Unit,
     onDismissBanner: () -> Unit,
     modifier: Modifier = Modifier,
@@ -391,24 +395,30 @@ fun InvizibleStyleFirewallScreen(
                     }
                 }
             } else {
-                LazyColumn(
+                PullToRefreshBox(
+                    isRefreshing = uiState.isRefreshing,
+                    onRefresh = onRefresh,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 16.dp),
                 ) {
-                    items(uiState.apps, key = { it.info.uid }) { item ->
-                        InvizibleExactRow(
-                            item = item,
-                            appsRepository = appsRepository,
-                            onToggleLan = { onToggleLan(item) },
-                            onToggleWifi = { onToggleWifi(item) },
-                            onToggleData = { onToggleData(item) },
-                            onToggleBypass = { onToggleBypassVpn(item) },
-                            onOpenDetails = { selectedDetailUid = item.info.uid },
-                        )
-                        HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
-                            thickness = 0.5.dp,
-                        )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 16.dp),
+                    ) {
+                        items(uiState.apps, key = { it.info.uid }) { item ->
+                            InvizibleExactRow(
+                                item = item,
+                                appsRepository = appsRepository,
+                                onToggleLan = { onToggleLan(item) },
+                                onToggleWifi = { onToggleWifi(item) },
+                                onToggleData = { onToggleData(item) },
+                                onToggleBypass = { onToggleBypassVpn(item) },
+                                onOpenDetails = { selectedDetailUid = item.info.uid },
+                            )
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                thickness = 0.5.dp,
+                            )
+                        }
                     }
                 }
             }
@@ -479,11 +489,13 @@ private fun CompactShieldBar(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
+                val hzLabel = "${uiState.vpnState.activeDisplayHz.toInt()} Hz"
                 Text(
-                    text = if (isRunning) "Shield Active • IPv4 + IPv6" else "Shield Paused",
+                    text = if (isRunning) "Shield Active • IPv4+IPv6 • $hzLabel" else "Shield Paused • $hzLabel",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     StatusDot(active = net.wifiConnected, color = semantic.wifiAccent)
@@ -600,12 +612,13 @@ private fun InvizibleExactRow(
                 Text(
                     text = item.info.appName,
                     color = when {
+                        item.isKgAgentHardBlocked -> semantic.blockRed
                         item.info.isSpecialKernelEntry -> semantic.kernelBlue
                         item.info.isSystemApp -> semantic.systemAmber
                         else -> MaterialTheme.colorScheme.onBackground
                     },
                     fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = if (item.isKgAgentHardBlocked) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -615,7 +628,14 @@ private fun InvizibleExactRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 11.sp,
                     )
-                    if (item.info.memberPackages.size > 1) {
+                    if (item.isKgAgentHardBlocked) {
+                        Text(
+                            text = " • HARD BLOCKED",
+                            color = semantic.blockRed,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    } else if (item.info.memberPackages.size > 1) {
                         Text(
                             text = " • ${item.info.memberPackages.size} apps",
                             color = semantic.kernelBlue,

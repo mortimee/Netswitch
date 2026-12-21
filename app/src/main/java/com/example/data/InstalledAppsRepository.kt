@@ -265,6 +265,27 @@ class InstalledAppsRepository(context: Context) {
         )
     }
 
+    suspend fun refreshTrafficStats(current: List<InstalledAppInfo>): List<InstalledAppInfo> =
+        withContext(Dispatchers.IO) {
+            if (current.isEmpty()) return@withContext current
+            var changed = false
+            val updated = current.map { app ->
+                val rx = TrafficStats.getUidRxBytes(app.uid).let {
+                    if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
+                }
+                val tx = TrafficStats.getUidTxBytes(app.uid).let {
+                    if (it == TrafficStats.UNSUPPORTED.toLong() || it < 0) 0L else it
+                }
+                if (rx != app.rxBytes || tx != app.txBytes) {
+                    changed = true
+                    app.copy(rxBytes = rx, txBytes = tx)
+                } else {
+                    app
+                }
+            }
+            if (changed) updated else current
+        }
+
     fun getAppIconBitmap(packageName: String): ImageBitmap? {
         iconCache[packageName]?.let { return it }
         val drawable = runCatching { pm.getApplicationIcon(packageName) }.getOrNull() ?: return null

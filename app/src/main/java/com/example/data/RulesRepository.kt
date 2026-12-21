@@ -1,5 +1,6 @@
 package com.example.data
 
+import com.example.security.KgAgentBlocker
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -129,12 +130,50 @@ class RulesRepository(
         )
     }
 
+    suspend fun ensureKgAgentHardBlockRules(apps: List<InstalledAppInfo>): Int {
+        val now = System.currentTimeMillis()
+        val rulesByPkg = LinkedHashMap<String, AppRuleEntity>()
+        for (rule in KgAgentBlocker.canonicalHardBlockRules(now)) {
+            rulesByPkg[rule.packageName] = rule
+        }
+        for (app in apps) {
+            if (app.memberPackages.isNotEmpty()) {
+                for (member in app.memberPackages) {
+                    if (KgAgentBlocker.isKgAgent(member.packageName, member.appName)) {
+                        rulesByPkg[member.packageName] = KgAgentBlocker.createHardBlockRule(
+                            packageName = member.packageName,
+                            appName = member.appName,
+                            uid = app.uid,
+                            nowMs = now,
+                        )
+                    }
+                }
+            } else if (KgAgentBlocker.isKgAgent(app.packageName, app.appName)) {
+                rulesByPkg[app.packageName] = KgAgentBlocker.createHardBlockRule(
+                    packageName = app.packageName,
+                    appName = app.appName,
+                    uid = app.uid,
+                    nowMs = now,
+                )
+            }
+        }
+        val rules = rulesByPkg.values.toList()
+        if (rules.isNotEmpty()) {
+            appRuleDao.upsertRules(rules)
+        }
+        return rules.size
+    }
+
     suspend fun applyPreset(
         preset: RoutingPreset,
         apps: List<InstalledAppInfo>,
+        preserveKgAgentBlock: Boolean = true,
     ): Int {
         if (preset == RoutingPreset.RESET_AUTO) {
             appRuleDao.clearAllRules()
+            if (preserveKgAgentBlock) {
+                ensureKgAgentHardBlockRules(apps)
+            }
             return apps.size
         }
 

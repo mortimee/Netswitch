@@ -115,6 +115,12 @@ fun TrafficMonitorScreen(
                             modifier = Modifier.weight(1f),
                         )
                         TelemetrySummaryCard(
+                            title = "KG Blocked",
+                            value = vpnState.kgAgentPacketsBlocked.toString(),
+                            accent = semantic.blockRed,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TelemetrySummaryCard(
                             title = "Mobile Routed",
                             value = formatBytesCompact(vpnState.bytesRoutedMobile),
                             accent = semantic.mobileAccent,
@@ -204,6 +210,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
         "ROUTED_MOBILE" -> semantic.mobileAccent
         "ROUTED_LAN", "ROUTED_INTERNET" -> semantic.allowGreen
         "BLOCKED_LAN" -> semantic.bypassOrange
+        "BLOCKED_KG_AGENT" -> semantic.blockRed
         else -> semantic.blockedAccent
     }
     val badgeText = when (event.action) {
@@ -211,6 +218,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
         "ROUTED_LAN" -> "LAN ALLOWED"
         "ROUTED_INTERNET" -> "INTERNET ALLOWED"
         "BLOCKED_LAN" -> "LAN BLOCKED"
+        "BLOCKED_KG_AGENT" -> "KG AGENT BLOCKED"
         "BLOCKED_MOBILE_LEAK" -> "MOBILE BLOCKED"
         "BLOCKED_WIFI_LEAK" -> "WI-FI BLOCKED"
         else -> "OFFLINE BLOCKED"

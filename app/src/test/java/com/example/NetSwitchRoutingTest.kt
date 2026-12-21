@@ -26,11 +26,11 @@ class NetSwitchRoutingTest {
         )
 
         val wifiOnState = DeviceNetworkState(wifiConnected = true, mobileConnected = true)
-        val capturedOnWifi = VpnStatusManager.computeCapturedTargets(rules, wifiOnState)
+        val capturedOnWifi = VpnStatusManager.computeCapturedTargets(rules, wifiOnState, forceBlockKgAgent = false)
         assertTrue(capturedOnWifi.isEmpty())
 
         val wifiOffState = DeviceNetworkState(wifiConnected = false, mobileConnected = true)
-        val capturedOnMobile = VpnStatusManager.computeCapturedTargets(rules, wifiOffState)
+        val capturedOnMobile = VpnStatusManager.computeCapturedTargets(rules, wifiOffState, forceBlockKgAgent = false)
         assertEquals(1, capturedOnMobile.size)
         assertEquals(CaptureDisposition.BLOCK_WRONG_NETWORK, capturedOnMobile.first().disposition)
     }
@@ -46,7 +46,7 @@ class NetSwitchRoutingTest {
         )
 
         val wifiOnState = DeviceNetworkState(wifiConnected = true, mobileConnected = false)
-        val captured = VpnStatusManager.computeCapturedTargets(rules, wifiOnState)
+        val captured = VpnStatusManager.computeCapturedTargets(rules, wifiOnState, forceBlockKgAgent = false)
         assertEquals(1, captured.size)
         assertEquals(CaptureDisposition.BLOCK_OFFLINE, captured.first().disposition)
     }
@@ -207,6 +207,7 @@ class NetSwitchRoutingTest {
         val captured = VpnStatusManager.computeCapturedTargets(
             rules,
             DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
         )
         assertEquals(1, captured.size)
         assertEquals("com.example.nolan", captured.first().packageName)

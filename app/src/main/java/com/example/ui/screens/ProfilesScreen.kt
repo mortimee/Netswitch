@@ -19,12 +19,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -34,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -43,13 +47,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.data.RoutingPreset
+import com.example.ui.AppsUiState
 import com.example.ui.SecurityUiState
 import com.example.ui.theme.LocalNetSwitchColors
 
 @Composable
 fun ProfilesScreen(
+    uiState: AppsUiState,
     securityState: SecurityUiState,
     onApplyPreset: (RoutingPreset) -> Unit,
+    onToggleKgAgentHardBlock: (Boolean) -> Unit,
+    onToggleAutoRestartOnBoot: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenAlwaysOnVpnSettings: () -> Unit,
     onOpenManagePassword: () -> Unit,
     onToggleLock: () -> Unit,
     modifier: Modifier = Modifier,
@@ -154,6 +164,22 @@ fun ProfilesScreen(
                 }
             }
 
+            item(key = "kg_agent_guard") {
+                KgAgentHardBlockCard(
+                    uiState = uiState,
+                    onToggleKgAgentHardBlock = onToggleKgAgentHardBlock,
+                )
+            }
+
+            item(key = "continuous_enforcement") {
+                ContinuousEnforcementCard(
+                    uiState = uiState,
+                    onToggleAutoRestartOnBoot = onToggleAutoRestartOnBoot,
+                    onOpenBatterySettings = onOpenBatterySettings,
+                    onOpenAlwaysOnVpnSettings = onOpenAlwaysOnVpnSettings,
+                )
+            }
+
             item(key = "security_settings") {
                 SecuritySettingsCard(
                     securityState = securityState,
@@ -164,6 +190,217 @@ fun ProfilesScreen(
 
             item(key = "quick_panel_tip") {
                 QuickPanelIntegrationCard(icon = Icons.Default.Tune)
+            }
+        }
+    }
+}
+
+@Composable
+private fun KgAgentHardBlockCard(
+    uiState: AppsUiState,
+    onToggleKgAgentHardBlock: (Boolean) -> Unit,
+) {
+    val semantic = LocalNetSwitchColors.current
+    val active = uiState.kgAgentHardBlockEnabled
+    val accent = if (active) semantic.blockRed else MaterialTheme.colorScheme.onSurfaceVariant
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("kg_agent_guard_card"),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, if (active) accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accent.copy(alpha = 0.16f),
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Block,
+                            contentDescription = "KG Agent hard block",
+                            tint = accent,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "KG Agent Total Block",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (active) {
+                            "Blocked on Wi-Fi, Data, LAN & VPN bypass"
+                        } else {
+                            "Hard-block disabled"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = accent,
+                    )
+                }
+                Switch(
+                    checked = active,
+                    onCheckedChange = onToggleKgAgentHardBlock,
+                    modifier = Modifier.testTag("kg_agent_hard_block_switch"),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Blocks Samsung KG Agent / Knox Guard (com.samsung.android.kgclient, com.samsung.android.app.knoxguard) from sending or receiving any IPv4, IPv6, Wi-Fi, Mobile Data, or LAN traffic — even after Reset All to Auto.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Detected on device: ${uiState.detectedKgAgentCount} • Packets dropped: ${uiState.vpnState.kgAgentPacketsBlocked}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContinuousEnforcementCard(
+    uiState: AppsUiState,
+    onToggleAutoRestartOnBoot: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenAlwaysOnVpnSettings: () -> Unit,
+) {
+    val semantic = LocalNetSwitchColors.current
+    val batteryOk = uiState.isIgnoringBatteryOptimizations
+    val displayHz = uiState.vpnState.activeDisplayHz.toInt()
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("continuous_enforcement_card"),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = semantic.allowGreen.copy(alpha = 0.16f),
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Shield,
+                            contentDescription = "Continuous background enforcement",
+                            tint = semantic.allowGreen,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Continuous Background Guard",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Watchdog recovery • No VPN bypass allowed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.allowGreen,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-resume on boot & updates",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Restarts firewall rules automatically after phone reboot.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = uiState.autoRestartOnBootEnabled,
+                    onCheckedChange = onToggleAutoRestartOnBoot,
+                    modifier = Modifier.testTag("auto_restart_boot_switch"),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenBatterySettings,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("open_battery_settings_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BatteryChargingFull,
+                        contentDescription = "Battery settings",
+                        tint = if (batteryOk) semantic.allowGreen else semantic.bypassOrange,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (batteryOk) "Battery OK" else "Fix Battery",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenAlwaysOnVpnSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("open_vpn_settings_button"),
+                ) {
+                    Text(
+                        text = "Always-On VPN",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Speed,
+                    contentDescription = "High refresh rate",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Display refresh locked to peak $displayHz Hz • Fast 400 ms packet telemetry",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

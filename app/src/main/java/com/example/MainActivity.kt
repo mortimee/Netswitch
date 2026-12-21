@@ -2,10 +2,13 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -71,6 +74,8 @@ import com.example.ui.screens.InvizibleStyleFirewallScreen
 import com.example.ui.screens.ProfilesScreen
 import com.example.ui.screens.TrafficMonitorScreen
 import com.example.ui.theme.NetSwitchTheme
+import com.example.vpn.EnforcementPrefs
+import com.example.vpn.VpnStatusManager
 
 const val ROUTE_APPS = "apps"
 const val ROUTE_PROFILES = "profiles"
@@ -112,11 +117,21 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var autoRequestVpnState by mutableStateOf(false)
     private var pauseRequestTokenState by mutableStateOf(0)
+    private var displayManager: DisplayManager? = null
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = enableHighestRefreshRate()
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) = enableHighestRefreshRate()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableShowWhenLocked()
+        enableHighestRefreshRate()
         enableEdgeToEdge()
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        displayManager?.registerDisplayListener(displayListener, null)
         handleIntentExtras(intent)
 
         setContent {
@@ -128,6 +143,18 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        enableHighestRefreshRate()
+        EnforcementPrefs.ensureVpnRunningIfDesired(this)
+        viewModel.refreshBatteryOptimizationState()
+    }
+
+    override fun onDestroy() {
+        displayManager?.unregisterDisplayListener(displayListener)
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -154,6 +181,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun enableHighestRefreshRate() {
+        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            windowManager.defaultDisplay
+        } ?: return
+
+        val currentMode = activeDisplay.mode
+        val supported = activeDisplay.supportedModes
+        val bestMode = supported
+            .filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                    it.physicalHeight == currentMode.physicalHeight
+            }
+            .maxByOrNull { it.refreshRate }
+            ?: supported.maxByOrNull { it.refreshRate }
+            ?: currentMode
+
+        val params = window.attributes
+        if (params.preferredDisplayModeId != bestMode.modeId ||
+            params.preferredRefreshRate != bestMode.refreshRate
+        ) {
+            params.preferredDisplayModeId = bestMode.modeId
+            params.preferredRefreshRate = bestMode.refreshRate
+            window.attributes = params
+        }
+        VpnStatusManager.updateDisplayRefreshRate(bestMode.refreshRate)
+    }
+
     companion object {
         const val EXTRA_AUTO_REQUEST_VPN = "extra_auto_request_vpn"
         const val EXTRA_REQUEST_PAUSE_VPN = "extra_request_pause_vpn"
@@ -175,12 +232,18 @@ fun NetSwitchRootScreen(
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.lockFirewallNow()
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.startLiveStatsPolling()
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.stopLiveStatsPolling()
+                    viewModel.lockFirewallNow()
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            viewModel.stopLiveStatsPolling()
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
@@ -380,17 +443,31 @@ fun NetSwitchRootScreen(
                                 onSetAppMode = { item, mode ->
                                     viewModel.setAppNetworkMode(item.info, mode)
                                 },
+                                onRefresh = { viewModel.refreshInstalledApps(isPullRefresh = true) },
                                 onLaunchApp = viewModel::launchTargetApp,
                                 onDismissBanner = viewModel::clearBannerMessage,
                             )
                         }
                         composable(ROUTE_PROFILES) {
                             ProfilesScreen(
+                                uiState = uiState,
                                 securityState = securityState,
                                 onApplyPreset = { preset ->
                                     viewModel.runProtectedAction {
                                         viewModel.applyPreset(preset)
                                         navigateTo(ROUTE_APPS)
+                                    }
+                                },
+                                onToggleKgAgentHardBlock = viewModel::toggleKgAgentHardBlock,
+                                onToggleAutoRestartOnBoot = viewModel::toggleAutoRestartOnBoot,
+                                onOpenBatterySettings = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                    }
+                                },
+                                onOpenAlwaysOnVpnSettings = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
                                     }
                                 },
                                 onOpenManagePassword = viewModel::openManagePasswordDialog,

@@ -10,6 +10,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import com.example.data.NetworkMode
 import com.example.data.TrafficEventEntity
+import com.example.security.KgAgentBlocker
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.InetSocketAddress
@@ -27,6 +28,7 @@ class TunPacketForwarder(
     private val capturedTargets: List<CapturedAppTarget>,
     private val cellularNetwork: Network?,
     private val onEvent: (TrafficEventEntity) -> Unit,
+    private val onReaderDied: (() -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -104,32 +106,44 @@ class TunPacketForwarder(
 
     private fun runTunReaderLoop(tunIn: FileInputStream, tunOut: FileOutputStream) {
         val packetBuffer = ByteArray(32767)
-        while (running.get()) {
-            val readLen = try {
-                tunIn.read(packetBuffer)
-            } catch (_: Exception) {
-                break
-            }
-            if (readLen < 0) break
-            if (readLen == 0) continue
-
-            val parsed = IpPacketParser.parse(packetBuffer, readLen) ?: continue
-            val target = resolveAppTarget(parsed) ?: continue
-
-            val isLan = IpPacketParser.isLanAddress(parsed.dstIpBytes)
-            when (target.disposition) {
-                CaptureDisposition.BLOCK_OFFLINE -> {
-                    if (isLan && target.allowLan) {
-                        forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
-                    } else {
-                        handleBlockedPacket(
-                            parsed,
-                            target,
-                            tunOut,
-                            actionOverride = if (isLan && !target.allowLan) "BLOCKED_LAN" else null,
-                        )
-                    }
+        try {
+            while (running.get()) {
+                val readLen = try {
+                    tunIn.read(packetBuffer)
+                } catch (_: Exception) {
+                    break
                 }
+                if (readLen < 0) break
+                if (readLen == 0) continue
+
+                val parsed = IpPacketParser.parse(packetBuffer, readLen) ?: continue
+                val target = resolveAppTarget(parsed) ?: continue
+
+                if (target.isHardBlockedKgAgent || KgAgentBlocker.isKgAgentPackage(target.packageName)) {
+                    handleBlockedPacket(
+                        packet = parsed,
+                        target = target,
+                        tunOut = tunOut,
+                        actionOverride = "BLOCKED_KG_AGENT",
+                        isKgAgent = true,
+                    )
+                    continue
+                }
+
+                val isLan = IpPacketParser.isLanAddress(parsed.dstIpBytes)
+                when (target.disposition) {
+                    CaptureDisposition.BLOCK_OFFLINE -> {
+                        if (isLan && target.allowLan) {
+                            forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
+                        } else {
+                            handleBlockedPacket(
+                                parsed,
+                                target,
+                                tunOut,
+                                actionOverride = if (isLan && !target.allowLan) "BLOCKED_LAN" else null,
+                            )
+                        }
+                    }
                 CaptureDisposition.BLOCK_WRONG_NETWORK -> {
                     if (isLan && target.allowLan) {
                         forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
@@ -161,6 +175,11 @@ class TunPacketForwarder(
                         }
                     }
                 }
+                }
+            }
+        } finally {
+            if (running.get()) {
+                onReaderDied?.invoke()
             }
         }
     }
@@ -170,8 +189,9 @@ class TunPacketForwarder(
         target: CapturedAppTarget,
         tunOut: FileOutputStream,
         actionOverride: String? = null,
+        isKgAgent: Boolean = false,
     ) {
-        VpnStatusManager.incrementBlockedPacket()
+        VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent)
         if (packet.protocol == IpPacketParser.PROTO_TCP && (packet.tcpFlags and IpPacketParser.TCP_SYN) != 0) {
             val rst = IpPacketParser.buildTcpRstReply(packet)
             writeToTun(tunOut, rst)
@@ -361,7 +381,7 @@ class TunPacketForwarder(
 
         while (running.get()) {
             try {
-                selector.select(500L)
+                selector.select(100L)
                 val keys = selector.selectedKeys().iterator()
                 while (keys.hasNext()) {
                     val key = keys.next()
@@ -444,7 +464,7 @@ class TunPacketForwarder(
                 }
 
                 val now = System.currentTimeMillis()
-                if (now - lastSweepMs > 15_000L) {
+                if (now - lastSweepMs > 10_000L) {
                     lastSweepMs = now
                     sweepExpiredSessions(now)
                 }
@@ -509,7 +529,9 @@ class TunPacketForwarder(
                 }
             }
         }
-        return capturedTargets.first()
+        // Fail-closed: if UID lookup failed, never accidentally forward a potentially blocked app's packet
+        return capturedTargets.firstOrNull { it.isHardBlockedKgAgent }
+            ?: capturedTargets.firstOrNull { it.disposition == CaptureDisposition.BLOCK_OFFLINE }
     }
 
     private fun formatProtocolLabel(packet: IpPacketParser.ParsedIpPacket): String {
@@ -527,7 +549,7 @@ class TunPacketForwarder(
         val now = System.currentTimeMillis()
         val throttleKey = "${target.packageName}:$action:$destination"
         val prev = lastLogTimestamps[throttleKey] ?: 0L
-        if (now - prev < 3_000L) return
+        if (now - prev < 400L) return
         lastLogTimestamps[throttleKey] = now
         onEvent(
             TrafficEventEntity(
