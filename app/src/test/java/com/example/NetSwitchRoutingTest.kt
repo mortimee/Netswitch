@@ -213,4 +213,188 @@ class NetSwitchRoutingTest {
         assertEquals("com.example.nolan", captured.first().packageName)
         assertEquals(CaptureDisposition.BLOCK_LAN_ONLY, captured.first().disposition)
     }
+
+    @Test
+    fun buildRejectReply_tcpAckProducesRstAndIncomingRstProducesNull() {
+        val srcIp = InetAddress.getByName("10.215.173.2").address
+        val dstIp = InetAddress.getByName("203.0.113.10").address
+
+        val ackPacket = IpPacketParser.buildTcpPacket(
+            srcIp = srcIp,
+            dstIp = dstIp,
+            srcPort = 51234,
+            dstPort = 443,
+            seqNum = 500L,
+            ackNum = 900L,
+            flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
+            payload = "hello".encodeToByteArray(),
+            payloadLength = 5,
+        )
+        val parsedAck = IpPacketParser.parse(ackPacket, ackPacket.size)!!
+        val rstBytes = IpPacketParser.buildRejectReply(ackPacket, ackPacket.size, parsedAck)
+        assertNotNull(rstBytes)
+        val parsedRst = IpPacketParser.parse(rstBytes!!, rstBytes.size)!!
+        assertEquals(4, parsedRst.version)
+        assertEquals(IpPacketParser.PROTO_TCP, parsedRst.protocol)
+        assertEquals(IpPacketParser.TCP_RST, parsedRst.tcpFlags)
+        assertEquals(900L, parsedRst.tcpSeq)
+        assertEquals(0L, parsedRst.tcpAck)
+        assertEquals(443, parsedRst.srcPort)
+        assertEquals(51234, parsedRst.dstPort)
+
+        // Incoming RST must NOT generate a reply (prevents RST loops)
+        val incomingRst = IpPacketParser.buildTcpPacket(
+            srcIp = srcIp,
+            dstIp = dstIp,
+            srcPort = 51234,
+            dstPort = 443,
+            seqNum = 500L,
+            ackNum = 0L,
+            flags = IpPacketParser.TCP_RST,
+        )
+        val parsedIncomingRst = IpPacketParser.parse(incomingRst, incomingRst.size)!!
+        assertEquals(null, IpPacketParser.buildRejectReply(incomingRst, incomingRst.size, parsedIncomingRst))
+    }
+
+    @Test
+    fun buildRejectReply_ipv4UdpProducesValidIcmpv4AdminProhibited() {
+        val srcIp = InetAddress.getByName("10.215.173.2").address
+        val dstIp = InetAddress.getByName("8.8.8.8").address
+        val payload = "kg-check-in".encodeToByteArray()
+
+        val udpBytes = IpPacketParser.buildUdpResponse(
+            srcIp = srcIp,
+            dstIp = dstIp,
+            srcPort = 49999,
+            dstPort = 443,
+            payload = payload,
+            payloadLength = payload.size,
+        )
+        val parsedUdp = IpPacketParser.parse(udpBytes, udpBytes.size)!!
+        val icmp = IpPacketParser.buildRejectReply(udpBytes, udpBytes.size, parsedUdp)
+        assertNotNull(icmp)
+        icmp!!
+
+        // IPv4 header checks
+        assertEquals(0x45, icmp[0].toInt() and 0xFF)
+        assertEquals(IpPacketParser.PROTO_ICMP, icmp[9].toInt() and 0xFF)
+        assertArrayEquals(dstIp, icmp.copyOfRange(12, 16))
+        assertArrayEquals(srcIp, icmp.copyOfRange(16, 20))
+
+        // ICMPv4 header: Type 3, Code 13 (Admin Prohibited)
+        assertEquals(IpPacketParser.ICMPV4_TYPE_DEST_UNREACHABLE, icmp[20].toInt() and 0xFF)
+        assertEquals(IpPacketParser.ICMPV4_CODE_ADMIN_PROHIBITED, icmp[21].toInt() and 0xFF)
+        // Quoted original packet starts at offset 28
+        assertArrayEquals(udpBytes, icmp.copyOfRange(28, 28 + udpBytes.size))
+        // Ones'-complement checksum over entire ICMP message (including checksum field) must be 0
+        assertEquals(0, verifyOnesComplement(icmp, 20, icmp.size - 20))
+    }
+
+    @Test
+    fun buildRejectReply_ipv6UdpProducesValidIcmpv6AdminProhibitedAndCapsAt1280() {
+        val srcIp = InetAddress.getByName("fd10:215:173::2").address
+        val dstIp = InetAddress.getByName("2606:4700:4700::1111").address
+        // Large payload (> 1280) to verify RFC 4443 MTU cap
+        val payload = ByteArray(1400) { (it and 0x7F).toByte() }
+
+        val udpBytes = IpPacketParser.buildUdpResponse(
+            srcIp = srcIp,
+            dstIp = dstIp,
+            srcPort = 52000,
+            dstPort = 443,
+            payload = payload,
+            payloadLength = payload.size,
+        )
+        val parsedUdp = IpPacketParser.parse(udpBytes, udpBytes.size)!!
+        val icmpv6 = IpPacketParser.buildRejectReply(udpBytes, udpBytes.size, parsedUdp)
+        assertNotNull(icmpv6)
+        icmpv6!!
+
+        assertEquals(1280, icmpv6.size)
+        assertEquals(6, (icmpv6[0].toInt() ushr 4) and 0x0F)
+        assertEquals(IpPacketParser.PROTO_ICMPV6, icmpv6[6].toInt() and 0xFF)
+        assertArrayEquals(dstIp, icmpv6.copyOfRange(8, 24))
+        assertArrayEquals(srcIp, icmpv6.copyOfRange(24, 40))
+
+        // ICMPv6 header: Type 1, Code 1 (Admin Prohibited)
+        assertEquals(IpPacketParser.ICMPV6_TYPE_DEST_UNREACHABLE, icmpv6[40].toInt() and 0xFF)
+        assertEquals(IpPacketParser.ICMPV6_CODE_ADMIN_PROHIBITED, icmpv6[41].toInt() and 0xFF)
+        // Quoted original packet prefix matches
+        assertArrayEquals(
+            udpBytes.copyOfRange(0, 1232),
+            icmpv6.copyOfRange(48, 1280),
+        )
+        // Verify ICMPv6 pseudo-header checksum evaluates to 0
+        assertEquals(
+            0,
+            verifyPseudoHeaderOnesComplement(
+                srcIp = dstIp,
+                dstIp = srcIp,
+                protocol = IpPacketParser.PROTO_ICMPV6,
+                packet = icmpv6,
+                offset = 40,
+                length = icmpv6.size - 40,
+            ),
+        )
+    }
+
+    @Test
+    fun buildRejectReply_suppressesMulticastAndBroadcast() {
+        val srcV4 = InetAddress.getByName("10.215.173.2").address
+        val mcastV4 = InetAddress.getByName("224.0.0.251").address
+        val pktV4 = IpPacketParser.buildUdpResponse(srcV4, mcastV4, 5353, 5353, byteArrayOf(1), 1)
+        val parsedV4 = IpPacketParser.parse(pktV4, pktV4.size)!!
+        assertEquals(null, IpPacketParser.buildRejectReply(pktV4, pktV4.size, parsedV4))
+
+        val srcV6 = InetAddress.getByName("fe80::1").address
+        val mcastV6 = InetAddress.getByName("ff02::fb").address
+        val pktV6 = IpPacketParser.buildUdpResponse(srcV6, mcastV6, 5353, 5353, byteArrayOf(1), 1)
+        val parsedV6 = IpPacketParser.parse(pktV6, pktV6.size)!!
+        assertEquals(null, IpPacketParser.buildRejectReply(pktV6, pktV6.size, parsedV6))
+    }
+
+    private fun verifyOnesComplement(data: ByteArray, offset: Int, length: Int): Int {
+        var sum = 0L
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            sum += (((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        if (i < end) sum += ((data[i].toInt() and 0xFF) shl 8).toLong()
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
+        return (sum.inv() and 0xFFFFL).toInt()
+    }
+
+    private fun verifyPseudoHeaderOnesComplement(
+        srcIp: ByteArray,
+        dstIp: ByteArray,
+        protocol: Int,
+        packet: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
+        var sum = 0L
+        var i = 0
+        while (i + 1 < srcIp.size) {
+            sum += (((srcIp[i].toInt() and 0xFF) shl 8) or (srcIp[i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        i = 0
+        while (i + 1 < dstIp.size) {
+            sum += (((dstIp[i].toInt() and 0xFF) shl 8) or (dstIp[i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        sum += ((length ushr 16) and 0xFFFF).toLong()
+        sum += (length and 0xFFFF).toLong()
+        sum += protocol.toLong()
+        i = 0
+        while (i + 1 < length) {
+            sum += (((packet[offset + i].toInt() and 0xFF) shl 8) or (packet[offset + i + 1].toInt() and 0xFF)).toLong()
+            i += 2
+        }
+        if (i < length) sum += ((packet[offset + i].toInt() and 0xFF) shl 8).toLong()
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
+        return (sum.inv() and 0xFFFFL).toInt()
+    }
 }

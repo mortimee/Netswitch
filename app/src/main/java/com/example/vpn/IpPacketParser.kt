@@ -4,10 +4,23 @@ import java.net.InetAddress
 import java.nio.ByteBuffer
 
 object IpPacketParser {
+    const val PROTO_ICMP = 1
     const val PROTO_TCP = 6
     const val PROTO_UDP = 17
+    const val PROTO_ICMPV6 = 58
+
+    const val ICMPV4_TYPE_DEST_UNREACHABLE = 3
+    const val ICMPV4_CODE_PORT_UNREACHABLE = 3
+    const val ICMPV4_CODE_ADMIN_PROHIBITED = 13
+
+    const val ICMPV6_TYPE_DEST_UNREACHABLE = 1
+    const val ICMPV6_CODE_ADMIN_PROHIBITED = 1
+    const val ICMPV6_CODE_PORT_UNREACHABLE = 4
 
     const val IPV6_HEADER_LEN = 40
+    private const val IPV4_MIN_MTU = 576
+    private const val IPV6_MIN_MTU = 1280
+    private const val ICMP_HEADER_LEN = 8
     private const val IPV6_EXT_HOP_BY_HOP = 0
     private const val IPV6_EXT_ROUTING = 43
     private const val IPV6_EXT_FRAGMENT = 44
@@ -263,9 +276,17 @@ object IpPacketParser {
     }
 
     fun buildTcpRstReply(packet: ParsedIpPacket): ByteArray {
-        val seq = if ((packet.tcpFlags and TCP_ACK) != 0) packet.tcpAck else 0L
-        val ack = (packet.tcpSeq + packet.payloadLength + if ((packet.tcpFlags and TCP_SYN) != 0) 1L else 0L) and 0xFFFFFFFFL
-        val flags = if ((packet.tcpFlags and TCP_ACK) != 0) TCP_RST else (TCP_RST or TCP_ACK)
+        val hasAck = (packet.tcpFlags and TCP_ACK) != 0
+        val seq = if (hasAck) packet.tcpAck else 0L
+        val synFinIncrement =
+            (if ((packet.tcpFlags and TCP_SYN) != 0) 1L else 0L) +
+                (if ((packet.tcpFlags and TCP_FIN) != 0) 1L else 0L)
+        val ack = if (hasAck) {
+            0L
+        } else {
+            (packet.tcpSeq + packet.payloadLength + synFinIncrement) and 0xFFFFFFFFL
+        }
+        val flags = if (hasAck) TCP_RST else (TCP_RST or TCP_ACK)
         return buildTcpPacket(
             srcIp = packet.dstIpBytes,
             dstIp = packet.srcIpBytes,
@@ -276,6 +297,108 @@ object IpPacketParser {
             flags = flags,
             windowSize = 0,
         )
+    }
+
+    /**
+     * Crafts an RFC 792/1812 ICMPv4 Destination Unreachable or RFC 4443 ICMPv6
+     * Destination Unreachable (Administratively Prohibited by default) packet
+     * quoting the invoking datagram so blocked sockets abort immediately.
+     */
+    fun buildIcmpUnreachableReply(
+        originalBuffer: ByteArray,
+        originalLength: Int,
+        packet: ParsedIpPacket,
+        icmpCode: Int = if (packet.isIpv6) ICMPV6_CODE_ADMIN_PROHIBITED else ICMPV4_CODE_ADMIN_PROHIBITED,
+    ): ByteArray? {
+        if (originalLength <= 0 || originalLength > originalBuffer.size) return null
+        if (packet.protocol == PROTO_ICMP || packet.protocol == PROTO_ICMPV6) return null
+        if (isMulticastOrBroadcast(packet.dstIpBytes)) return null
+
+        val validOrigLen = packet.totalLength.coerceAtMost(originalLength)
+        return if (packet.isIpv6) {
+            val maxQuoted = IPV6_MIN_MTU - IPV6_HEADER_LEN - ICMP_HEADER_LEN
+            val quotedLen = validOrigLen.coerceAtMost(maxQuoted)
+            val icmpLen = ICMP_HEADER_LEN + quotedLen
+            val out = ByteArray(IPV6_HEADER_LEN + icmpLen)
+
+            writeIpv6Header(
+                out = out,
+                payloadLength = icmpLen,
+                nextHeader = PROTO_ICMPV6,
+                srcIp = packet.dstIpBytes,
+                dstIp = packet.srcIpBytes,
+            )
+            out[IPV6_HEADER_LEN] = ICMPV6_TYPE_DEST_UNREACHABLE.toByte()
+            out[IPV6_HEADER_LEN + 1] = (icmpCode and 0xFF).toByte()
+            // Bytes +2..+3 checksum placeholder, bytes +4..+7 unused (0)
+            System.arraycopy(originalBuffer, 0, out, IPV6_HEADER_LEN + ICMP_HEADER_LEN, quotedLen)
+            val checksum = computeTransportChecksum(
+                srcIp = packet.dstIpBytes,
+                dstIp = packet.srcIpBytes,
+                protocol = PROTO_ICMPV6,
+                packet = out,
+                transportOffset = IPV6_HEADER_LEN,
+                transportLength = icmpLen,
+            )
+            writeUShort(out, IPV6_HEADER_LEN + 2, checksum)
+            out
+        } else {
+            val ipHeaderLen = 20
+            val maxQuoted = IPV4_MIN_MTU - ipHeaderLen - ICMP_HEADER_LEN
+            val quotedLen = validOrigLen.coerceAtMost(maxQuoted)
+            val icmpLen = ICMP_HEADER_LEN + quotedLen
+            val totalLen = ipHeaderLen + icmpLen
+            val out = ByteArray(totalLen)
+
+            writeIpv4Header(
+                out = out,
+                totalLength = totalLen,
+                protocol = PROTO_ICMP,
+                srcIp = packet.dstIpBytes,
+                dstIp = packet.srcIpBytes,
+            )
+            out[ipHeaderLen] = ICMPV4_TYPE_DEST_UNREACHABLE.toByte()
+            out[ipHeaderLen + 1] = (icmpCode and 0xFF).toByte()
+            // Bytes +2..+3 checksum placeholder, bytes +4..+7 unused (0)
+            System.arraycopy(originalBuffer, 0, out, ipHeaderLen + ICMP_HEADER_LEN, quotedLen)
+            val checksum = onesComplementChecksum(out, ipHeaderLen, icmpLen)
+            writeUShort(out, ipHeaderLen + 2, checksum)
+            out
+        }
+    }
+
+    /**
+     * Builds the fastest RFC-compliant reject packet for a blocked outbound flow:
+     * - TCP (non-RST): IPv4/IPv6 TCP RST (or RST+ACK)
+     * - UDP / other: ICMPv4 / ICMPv6 Destination Unreachable (Admin Prohibited)
+     * - Incoming RST, ICMP/ICMPv6, or multicast/broadcast: null (prevents loops)
+     */
+    fun buildRejectReply(
+        originalBuffer: ByteArray,
+        originalLength: Int,
+        packet: ParsedIpPacket,
+    ): ByteArray? {
+        if (isMulticastOrBroadcast(packet.dstIpBytes)) return null
+        return when (packet.protocol) {
+            PROTO_TCP -> {
+                if ((packet.tcpFlags and TCP_RST) != 0) null else buildTcpRstReply(packet)
+            }
+            PROTO_UDP -> buildIcmpUnreachableReply(originalBuffer, originalLength, packet)
+            PROTO_ICMP, PROTO_ICMPV6 -> null
+            else -> buildIcmpUnreachableReply(originalBuffer, originalLength, packet)
+        }
+    }
+
+    fun isMulticastOrBroadcast(ipBytes: ByteArray): Boolean {
+        return if (ipBytes.size == 4) {
+            val b0 = ipBytes[0].toInt() and 0xFF
+            val allOnes = ipBytes.all { (it.toInt() and 0xFF) == 0xFF }
+            allOnes || b0 in 224..239
+        } else if (ipBytes.size == 16) {
+            (ipBytes[0].toInt() and 0xFF) == 0xFF
+        } else {
+            false
+        }
     }
 
     fun formatIpBytes(ipBytes: ByteArray): String {

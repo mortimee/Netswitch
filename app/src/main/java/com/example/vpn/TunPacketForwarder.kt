@@ -121,6 +121,8 @@ class TunPacketForwarder(
 
                 if (target.isHardBlockedKgAgent || KgAgentBlocker.isKgAgentPackage(target.packageName)) {
                     handleBlockedPacket(
+                        rawBuffer = packetBuffer,
+                        rawLength = readLen,
                         packet = parsed,
                         target = target,
                         tunOut = tunOut,
@@ -137,9 +139,11 @@ class TunPacketForwarder(
                             forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
                         } else {
                             handleBlockedPacket(
-                                parsed,
-                                target,
-                                tunOut,
+                                rawBuffer = packetBuffer,
+                                rawLength = readLen,
+                                packet = parsed,
+                                target = target,
+                                tunOut = tunOut,
                                 actionOverride = if (isLan && !target.allowLan) "BLOCKED_LAN" else null,
                             )
                         }
@@ -149,27 +153,49 @@ class TunPacketForwarder(
                         forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_LAN")
                     } else {
                         handleBlockedPacket(
-                            parsed,
-                            target,
-                            tunOut,
+                            rawBuffer = packetBuffer,
+                            rawLength = readLen,
+                            packet = parsed,
+                            target = target,
+                            tunOut = tunOut,
                             actionOverride = if (isLan && !target.allowLan) "BLOCKED_LAN" else null,
                         )
                     }
                 }
                 CaptureDisposition.BLOCK_LAN_ONLY -> {
                     if (isLan) {
-                        handleBlockedPacket(parsed, target, tunOut, actionOverride = "BLOCKED_LAN")
+                        handleBlockedPacket(
+                            rawBuffer = packetBuffer,
+                            rawLength = readLen,
+                            packet = parsed,
+                            target = target,
+                            tunOut = tunOut,
+                            actionOverride = "BLOCKED_LAN",
+                        )
                     } else {
                         forwardOverNetwork(packetBuffer, parsed, target, null, tunOut, "ROUTED_INTERNET")
                     }
                 }
                 CaptureDisposition.FORWARD_CELLULAR -> {
                     if (isLan && !target.allowLan) {
-                        handleBlockedPacket(parsed, target, tunOut, actionOverride = "BLOCKED_LAN")
+                        handleBlockedPacket(
+                            rawBuffer = packetBuffer,
+                            rawLength = readLen,
+                            packet = parsed,
+                            target = target,
+                            tunOut = tunOut,
+                            actionOverride = "BLOCKED_LAN",
+                        )
                     } else {
                         val cellNet = cellularNetwork
                         if (cellNet == null) {
-                            handleBlockedPacket(parsed, target, tunOut)
+                            handleBlockedPacket(
+                                rawBuffer = packetBuffer,
+                                rawLength = readLen,
+                                packet = parsed,
+                                target = target,
+                                tunOut = tunOut,
+                            )
                         } else {
                             forwardOverNetwork(packetBuffer, parsed, target, cellNet, tunOut, "ROUTED_MOBILE")
                         }
@@ -185,6 +211,8 @@ class TunPacketForwarder(
     }
 
     private fun handleBlockedPacket(
+        rawBuffer: ByteArray,
+        rawLength: Int,
         packet: IpPacketParser.ParsedIpPacket,
         target: CapturedAppTarget,
         tunOut: FileOutputStream,
@@ -192,9 +220,15 @@ class TunPacketForwarder(
         isKgAgent: Boolean = false,
     ) {
         VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent)
-        if (packet.protocol == IpPacketParser.PROTO_TCP && (packet.tcpFlags and IpPacketParser.TCP_SYN) != 0) {
-            val rst = IpPacketParser.buildTcpRstReply(packet)
-            writeToTun(tunOut, rst)
+        val rejectReply = IpPacketParser.buildRejectReply(rawBuffer, rawLength, packet)
+        if (rejectReply != null) {
+            writeToTun(tunOut, rejectReply)
+        }
+        val rejectTag = when {
+            rejectReply == null -> ""
+            packet.protocol == IpPacketParser.PROTO_TCP -> "→RST"
+            packet.isIpv6 -> "→ICMPv6"
+            else -> "→ICMP"
         }
         val action = actionOverride ?: when (target.mode) {
             NetworkMode.WIFI_ONLY -> "BLOCKED_MOBILE_LEAK"
@@ -205,7 +239,7 @@ class TunPacketForwarder(
         emitThrottledEvent(
             target = target,
             action = action,
-            protocol = formatProtocolLabel(packet),
+            protocol = "${formatProtocolLabel(packet)}$rejectTag",
             destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
             bytes = packet.totalLength.toLong(),
         )
