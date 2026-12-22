@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DataSaverOn
+import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhoneAndroid
@@ -71,6 +72,8 @@ fun ProfilesScreen(
     onResetKgAgentDailyQuota: () -> Unit,
     onKillKgAgentBackgroundNow: () -> Unit,
     onOpenKgAgentAppInfo: () -> Unit,
+    onOpenSecureFolder: () -> Unit = {},
+    onViewSecureFolderTab: () -> Unit = {},
     onToggleAutoRestartOnBoot: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
@@ -134,6 +137,7 @@ fun ProfilesScreen(
                     RoutingPreset.DATA_SAVER -> Icons.Default.DataSaverOn to semantic.wifiAccent
                     RoutingPreset.PUBLIC_WIFI_GUARD -> Icons.Default.Security to semantic.mobileAccent
                     RoutingPreset.FOCUS_OFFLINE -> Icons.Default.Block to semantic.blockedAccent
+                    RoutingPreset.SECURE_FOLDER_STRICT -> Icons.Default.FolderSpecial to semantic.kernelBlue
                     RoutingPreset.RESET_AUTO -> Icons.Default.AutoAwesome to semantic.autoAccent
                 }
 
@@ -208,6 +212,14 @@ fun ProfilesScreen(
                     onResetKgAgentDailyQuota = onResetKgAgentDailyQuota,
                     onKillKgAgentBackgroundNow = onKillKgAgentBackgroundNow,
                     onOpenKgAgentAppInfo = onOpenKgAgentAppInfo,
+                )
+            }
+
+            item(key = "secure_folder_profile") {
+                SecureFolderProfileCard(
+                    uiState = uiState,
+                    onOpenSecureFolder = onOpenSecureFolder,
+                    onViewSecureFolderTab = onViewSecureFolderTab,
                 )
             }
 
@@ -773,3 +785,112 @@ private fun QuickPanelIntegrationCard(icon: ImageVector) {
         }
     }
 }
+
+@Composable
+private fun SecureFolderProfileCard(
+    uiState: AppsUiState,
+    onOpenSecureFolder: () -> Unit,
+    onViewSecureFolderTab: () -> Unit,
+) {
+    val semantic = LocalNetSwitchColors.current
+    val status = uiState.profileStatus
+    val accent = semantic.kernelBlue
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("secure_folder_profile_card"),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = accent.copy(alpha = 0.16f),
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.FolderSpecial,
+                            contentDescription = "Secure Folder profile",
+                            tint = accent,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Secure Folder / Work Profile",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Active: ${status.activeProfileLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = accent,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = if (status.isRunningInsideIsolatedProfile) {
+                    "This NetSwitch instance is running inside an isolated profile. Its rules, database, and VPN tunnel are completely separate from your main profile."
+                } else {
+                    "To give Secure Folder apps their own firewall profile and VPN tunnel, open Secure Folder → tap + (Add apps) → add NetSwitch. Android isolates each profile's VPN scope so main-profile rules cannot intercept Secure Folder traffic."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Other profiles detected: ${status.otherProfilesCount} • Visible cross-profile apps: ${status.crossProfileAppsCount}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onViewSecureFolderTab,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent.copy(alpha = 0.18f),
+                        contentColor = accent,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("profiles_view_secure_folder_button"),
+                ) {
+                    Text(
+                        text = "View Profile Tab",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                if (status.isSecureFolderInstalled) {
+                    OutlinedButton(
+                        onClick = onOpenSecureFolder,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("profiles_open_secure_folder_button"),
+                    ) {
+                        Text(
+                            text = "Open Folder",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

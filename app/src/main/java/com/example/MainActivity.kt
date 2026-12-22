@@ -66,6 +66,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.profile.FirewallProfileScope
 import com.example.security.KgAgentQuotaManager
 import com.example.ui.MainViewModel
 import com.example.ui.components.InstallActivationScreen
@@ -447,6 +448,8 @@ fun NetSwitchRootScreen(
                                 onRefresh = { viewModel.refreshInstalledApps(isPullRefresh = true) },
                                 onLaunchApp = viewModel::launchTargetApp,
                                 onDismissBanner = viewModel::clearBannerMessage,
+                                onSelectProfileScope = viewModel::selectProfileScope,
+                                onOpenSecureFolder = viewModel::openSecureFolderApp,
                             )
                         }
                         composable(ROUTE_PROFILES) {
@@ -470,6 +473,11 @@ fun NetSwitchRootScreen(
                                             context.startActivity(KgAgentQuotaManager.buildAppInfoIntent(pkg))
                                         }
                                     }
+                                },
+                                onOpenSecureFolder = viewModel::openSecureFolderApp,
+                                onViewSecureFolderTab = {
+                                    viewModel.selectProfileScope(FirewallProfileScope.SECURE_FOLDER)
+                                    navigateTo(ROUTE_APPS)
                                 },
                                 onToggleAutoRestartOnBoot = viewModel::toggleAutoRestartOnBoot,
                                 onOpenBatterySettings = {

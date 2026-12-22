@@ -16,6 +16,10 @@ import com.example.data.NetworkMonitor
 import com.example.data.RoutingPreset
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
+import com.example.profile.AndroidProfileStatus
+import com.example.profile.CrossProfileAppEntry
+import com.example.profile.FirewallProfileScope
+import com.example.profile.ProfileManager
 import com.example.security.KgAgentBlocker
 import com.example.security.KgAgentQuotaManager
 import com.example.security.SecurityManager
@@ -97,6 +101,9 @@ data class AppsUiState(
     val sortOrder: AppSortOrder = AppSortOrder.RULE_PRIORITY,
     val deviceNetworkState: DeviceNetworkState = DeviceNetworkState(),
     val vpnState: VpnRuntimeState = VpnRuntimeState(),
+    val selectedProfileScope: FirewallProfileScope = FirewallProfileScope.MAIN_PROFILE,
+    val profileStatus: AndroidProfileStatus = AndroidProfileStatus(),
+    val crossProfileApps: List<CrossProfileAppEntry> = emptyList(),
     val statusBannerMessage: String? = null,
 )
 
@@ -119,6 +126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val networkMonitor = NetworkMonitor.getInstance(application)
     private val securityManager = SecurityManager(application)
     private val kgQuotaManager = KgAgentQuotaManager(application)
+    private val profileManager = ProfileManager(application)
 
     private var pendingProtectedAction: (() -> Unit)? = null
     private val _securityState = MutableStateFlow(
@@ -145,12 +153,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val kgAgentHardBlockFlow = MutableStateFlow(EnforcementPrefs.isKgAgentHardBlockEnabled(application))
     private val autoRestartBootFlow = MutableStateFlow(EnforcementPrefs.isAutoRestartOnBootEnabled(application))
     private val batteryUnrestrictedFlow = MutableStateFlow(EnforcementPrefs.isIgnoringBatteryOptimizations(application))
+    private val selectedProfileScopeFlow = MutableStateFlow(FirewallProfileScope.MAIN_PROFILE)
+    private val profileStatusFlow = MutableStateFlow(profileManager.loadProfileStatus())
+    private val crossProfileAppsFlow = MutableStateFlow<List<CrossProfileAppEntry>>(emptyList())
+
+    private data class ProfileUiParams(
+        val selectedScope: FirewallProfileScope,
+        val status: AndroidProfileStatus,
+        val crossApps: List<CrossProfileAppEntry>,
+    )
+
+    private val profileUiParamsFlow = combine(
+        selectedProfileScopeFlow,
+        profileStatusFlow,
+        crossProfileAppsFlow,
+    ) { scope, status, apps ->
+        ProfileUiParams(scope, status, apps)
+    }
 
     private data class EnforcementUiParams(
         val kgHardBlock: Boolean,
         val autoRestartBoot: Boolean,
         val batteryUnrestricted: Boolean,
         val isRefreshing: Boolean,
+        val profile: ProfileUiParams,
     )
 
     private val enforcementParamsFlow = combine(
@@ -158,8 +184,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoRestartBootFlow,
         batteryUnrestrictedFlow,
         isRefreshingFlow,
-    ) { kgHardBlock, autoBoot, batteryOk, refreshing ->
-        EnforcementUiParams(kgHardBlock, autoBoot, batteryOk, refreshing)
+        profileUiParamsFlow,
+    ) { kgHardBlock, autoBoot, batteryOk, refreshing, profile ->
+        EnforcementUiParams(kgHardBlock, autoBoot, batteryOk, refreshing, profile)
     }
 
     private data class FilterParams(
@@ -308,6 +335,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sortOrder = params.sort,
             deviceNetworkState = netState,
             vpnState = vpnState,
+            selectedProfileScope = params.enforcement.profile.selectedScope,
+            profileStatus = params.enforcement.profile.status,
+            crossProfileApps = params.enforcement.profile.crossApps,
             statusBannerMessage = params.banner,
         )
     }.stateIn(
@@ -378,6 +408,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val loaded = appsRepository.loadInstalledApps()
             installedAppsFlow.value = loaded
+            val crossApps = profileManager.loadCrossProfileApps()
+            val status = profileManager.loadProfileStatus(crossProfileCount = crossApps.size)
+            crossProfileAppsFlow.value = crossApps
+            profileStatusFlow.value = status
+            if (status.isRunningInsideIsolatedProfile) {
+                selectedProfileScopeFlow.value = FirewallProfileScope.SECURE_FOLDER
+            }
             if (EnforcementPrefs.isKgAgentHardBlockEnabled(getApplication())) {
                 rulesRepository.ensureKgAgentHardBlockRules(loaded)
                 AppNetworkVpnService.reloadRulesIfRunning(getApplication())
@@ -385,6 +422,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
             isLoadingFlow.value = false
             isRefreshingFlow.value = false
+        }
+    }
+
+    fun selectProfileScope(scope: FirewallProfileScope) {
+        selectedProfileScopeFlow.value = scope
+    }
+
+    fun openSecureFolderApp() {
+        val intent = profileManager.buildOpenSecureFolderIntent()
+        if (intent != null) {
+            runCatching { getApplication<Application>().startActivity(intent) }
+                .onFailure {
+                    bannerMessageFlow.value = "Could not launch Samsung Secure Folder."
+                }
+        } else {
+            bannerMessageFlow.value = "Samsung Secure Folder is not installed on this device."
         }
     }
 

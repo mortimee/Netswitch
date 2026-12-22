@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -25,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.ImportExport
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lan
@@ -76,6 +78,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.InstalledAppsRepository
 import com.example.data.NetworkMode
+import com.example.profile.CrossProfileAppEntry
+import com.example.profile.FirewallProfileScope
 import com.example.ui.AppNetworkItem
 import com.example.ui.AppsUiState
 import com.example.ui.SecurityUiState
@@ -102,6 +106,8 @@ fun InvizibleStyleFirewallScreen(
     onRefresh: () -> Unit,
     onLaunchApp: (String) -> Unit,
     onDismissBanner: () -> Unit,
+    onSelectProfileScope: (FirewallProfileScope) -> Unit = {},
+    onOpenSecureFolder: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalNetSwitchColors.current
@@ -137,11 +143,28 @@ fun InvizibleStyleFirewallScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Firewall",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Firewall",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                if (uiState.profileStatus.isRunningInsideIsolatedProfile) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = semantic.kernelBlue.copy(alpha = 0.18f),
+                                    ) {
+                                        Text(
+                                            text = "SECURE FOLDER",
+                                            color = semantic.kernelBlue,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = "${uiState.apps.size} entries • ${uiState.customRuleCount} custom rules",
                                 style = MaterialTheme.typography.labelMedium,
@@ -281,6 +304,59 @@ fun InvizibleStyleFirewallScreen(
                         }
                     }
 
+                    // Profile Scope Selector (Main Profile vs Secure Folder / Work Profile)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = uiState.selectedProfileScope == FirewallProfileScope.MAIN_PROFILE,
+                            onClick = { onSelectProfileScope(FirewallProfileScope.MAIN_PROFILE) },
+                            label = {
+                                Text(
+                                    text = if (uiState.profileStatus.isRunningInsideIsolatedProfile) {
+                                        "This Profile"
+                                    } else {
+                                        "Main Profile"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("profile_scope_main"),
+                        )
+                        val crossCount = uiState.crossProfileApps.size
+                        FilterChip(
+                            selected = uiState.selectedProfileScope == FirewallProfileScope.SECURE_FOLDER,
+                            onClick = { onSelectProfileScope(FirewallProfileScope.SECURE_FOLDER) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.FolderSpecial,
+                                    contentDescription = "Secure Folder profile",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (crossCount > 0) "Secure Folder ($crossCount)" else "Secure Folder",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = semantic.kernelBlue.copy(alpha = 0.2f),
+                                selectedLabelColor = semantic.kernelBlue,
+                                selectedLeadingIconColor = semantic.kernelBlue,
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("profile_scope_secure_folder"),
+                        )
+                    }
+
                     // Search Bar
                     OutlinedTextField(
                         value = uiState.searchQuery,
@@ -328,29 +404,52 @@ fun InvizibleStyleFirewallScreen(
                     )
 
                     // Column Headers matching InviZible Pro (aligned with 48.dp touch targets)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    if (uiState.selectedProfileScope == FirewallProfileScope.MAIN_PROFILE ||
+                        uiState.profileStatus.isRunningInsideIsolatedProfile
                     ) {
-                        Text(
-                            text = "APP / UID",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        ColumnHeaderLabel("LAN")
-                        ColumnHeaderLabel("WIFI")
-                        ColumnHeaderLabel("DATA")
-                        ColumnHeaderLabel("VPN")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "APP / UID",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            ColumnHeaderLabel("LAN")
+                            ColumnHeaderLabel("WIFI")
+                            ColumnHeaderLabel("DATA")
+                            ColumnHeaderLabel("VPN")
+                        }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
                 }
             }
 
-            if (uiState.isLoading && uiState.apps.isEmpty()) {
+            val showCrossProfileView = uiState.selectedProfileScope == FirewallProfileScope.SECURE_FOLDER &&
+                !uiState.profileStatus.isRunningInsideIsolatedProfile
+
+            if (showCrossProfileView) {
+                val filteredCrossApps = remember(uiState.crossProfileApps, uiState.searchQuery) {
+                    val q = uiState.searchQuery.trim()
+                    if (q.isEmpty()) uiState.crossProfileApps
+                    else uiState.crossProfileApps.filter {
+                        it.appName.contains(q, ignoreCase = true) ||
+                            it.packageName.contains(q, ignoreCase = true)
+                    }
+                }
+                SecureFolderCrossProfileList(
+                    apps = filteredCrossApps,
+                    isSecureFolderInstalled = uiState.profileStatus.isSecureFolderInstalled,
+                    otherProfilesCount = uiState.profileStatus.otherProfilesCount,
+                    onOpenSecureFolder = onOpenSecureFolder,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (uiState.isLoading && uiState.apps.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center,
@@ -404,6 +503,25 @@ fun InvizibleStyleFirewallScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(bottom = 16.dp),
                     ) {
+                        if (uiState.profileStatus.isRunningInsideIsolatedProfile) {
+                            item(key = "isolated_active_banner") {
+                                Surface(
+                                    color = semantic.kernelBlue.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, semantic.kernelBlue.copy(alpha = 0.4f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = "Isolated profile active (${uiState.profileStatus.activeProfileLabel}) — rules and VPN tunnel here are completely separate from your main profile.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(10.dp),
+                                    )
+                                }
+                            }
+                        }
                         items(uiState.apps, key = { it.info.uid }) { item ->
                             InvizibleExactRow(
                                 item = item,
@@ -797,3 +915,188 @@ private fun InvizibleStateBox(
         }
     }
 }
+
+@Composable
+private fun SecureFolderCrossProfileList(
+    apps: List<CrossProfileAppEntry>,
+    isSecureFolderInstalled: Boolean,
+    otherProfilesCount: Int,
+    onOpenSecureFolder: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val semantic = LocalNetSwitchColors.current
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item(key = "secure_folder_info") {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, semantic.kernelBlue.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("secure_folder_info_card"),
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.FolderSpecial,
+                            contentDescription = "Secure Folder profile",
+                            tint = semantic.kernelBlue,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Secure Folder / Work Profile",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Android strictly isolates each profile's VPN tunnel. To give Secure Folder apps their own firewall rules and VPN, open Secure Folder, tap + (Add apps), and add NetSwitch inside it. That second instance runs as its own independent profile.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Profiles visible to OS: $otherProfilesCount • Visible cross-profile apps: ${apps.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (isSecureFolderInstalled) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Button(
+                            onClick = onOpenSecureFolder,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = semantic.kernelBlue,
+                                contentColor = Color.White,
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_secure_folder_button"),
+                        ) {
+                            Text(
+                                text = "Open Secure Folder",
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (apps.isEmpty()) {
+            item(key = "no_cross_profile_apps") {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Profile apps hidden by Android",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(32.dp),
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "No cross-profile apps exposed",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "For privacy, Samsung Secure Folder hides its apps from the main profile when locked or isolated. Add NetSwitch inside Secure Folder to see and firewall all Secure Folder apps directly.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            }
+        } else {
+            items(apps, key = { it.profileKey }) { entry ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (entry.iconBitmap != null) {
+                            Image(
+                                bitmap = entry.iconBitmap,
+                                contentDescription = entry.appName,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(8.dp)),
+                            )
+                        } else {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(semantic.kernelBlue.copy(alpha = 0.14f)),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderSpecial,
+                                    contentDescription = entry.appName,
+                                    tint = semantic.kernelBlue,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = entry.appName,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = entry.packageName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = semantic.kernelBlue.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "In profile",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = semantic.kernelBlue,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

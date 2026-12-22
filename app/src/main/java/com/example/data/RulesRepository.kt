@@ -24,6 +24,11 @@ enum class RoutingPreset(
         title = "Focus Offline",
         subtitle = "Blocks social & streaming apps from all networks while keeping essential work and messaging connected.",
     ),
+    SECURE_FOLDER_STRICT(
+        id = "secure_folder_strict",
+        title = "Secure Folder Isolation",
+        subtitle = "Blocks non-essential apps in this profile and limits messaging & browsers to Wi-Fi Only.",
+    ),
     RESET_AUTO(
         id = "reset_auto",
         title = "Reset All to Auto",
@@ -194,6 +199,12 @@ class RulesRepository(
                 RoutingPreset.FOCUS_OFFLINE -> when (app.category) {
                     AppCategory.STREAMING, AppCategory.SOCIAL -> NetworkMode.BLOCKED
                     else -> null
+                }
+                RoutingPreset.SECURE_FOLDER_STRICT -> when (app.category) {
+                    AppCategory.MESSAGING, AppCategory.BROWSER -> NetworkMode.WIFI_ONLY
+                    AppCategory.STREAMING, AppCategory.SOCIAL, AppCategory.UTILITY,
+                    AppCategory.SAMSUNG, AppCategory.FINANCE -> NetworkMode.BLOCKED
+                    AppCategory.SYSTEM, AppCategory.KERNEL -> null
                 }
                 RoutingPreset.RESET_AUTO -> null
             }
