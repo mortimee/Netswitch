@@ -4,6 +4,7 @@ import com.example.data.AppRuleEntity
 import com.example.data.DeviceNetworkState
 import com.example.data.NetworkMode
 import com.example.security.KgAgentBlocker
+import com.example.security.KgAgentQuotaSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +38,7 @@ data class VpnRuntimeState(
     val cellularBoundAvailable: Boolean = false,
     val lastHealTimestampMs: Long = 0L,
     val activeDisplayHz: Float = 60f,
+    val kgAgentQuota: KgAgentQuotaSnapshot = KgAgentQuotaSnapshot(),
     val lastError: String? = null,
 )
 
@@ -64,6 +66,10 @@ object VpnStatusManager {
 
     fun recordSelfHeal(timestampMs: Long = System.currentTimeMillis()) {
         _state.update { it.copy(lastHealTimestampMs = timestampMs) }
+    }
+
+    fun updateKgAgentQuota(snapshot: KgAgentQuotaSnapshot) {
+        _state.update { it.copy(kgAgentQuota = snapshot) }
     }
 
     fun updateRuleSummary(

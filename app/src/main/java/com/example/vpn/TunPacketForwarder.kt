@@ -29,6 +29,7 @@ class TunPacketForwarder(
     private val cellularNetwork: Network?,
     private val onEvent: (TrafficEventEntity) -> Unit,
     private val onReaderDied: (() -> Unit)? = null,
+    private val onKgAgentPacketBlocked: ((packageName: String, bytes: Long) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -220,6 +221,9 @@ class TunPacketForwarder(
         isKgAgent: Boolean = false,
     ) {
         VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent)
+        if (isKgAgent) {
+            onKgAgentPacketBlocked?.invoke(target.packageName, packet.totalLength.toLong())
+        }
         val rejectReply = IpPacketParser.buildRejectReply(rawBuffer, rawLength, packet)
         if (rejectReply != null) {
             writeToTun(tunOut, rejectReply)

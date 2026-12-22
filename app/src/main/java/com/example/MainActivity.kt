@@ -66,6 +66,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.security.KgAgentQuotaManager
 import com.example.ui.MainViewModel
 import com.example.ui.components.InstallActivationScreen
 import com.example.ui.components.ManageFirewallPasswordDialog
@@ -459,6 +460,17 @@ fun NetSwitchRootScreen(
                                     }
                                 },
                                 onToggleKgAgentHardBlock = viewModel::toggleKgAgentHardBlock,
+                                onSetKgAgentDailyLimit = viewModel::setKgAgentDailyLimit,
+                                onResetKgAgentDailyQuota = viewModel::resetKgAgentDailyQuota,
+                                onKillKgAgentBackgroundNow = viewModel::killKgAgentBackgroundNow,
+                                onOpenKgAgentAppInfo = {
+                                    val pkg = viewModel.resolveKgAgentAppInfoPackage()
+                                    if (pkg != null) {
+                                        runCatching {
+                                            context.startActivity(KgAgentQuotaManager.buildAppInfoIntent(pkg))
+                                        }
+                                    }
+                                },
                                 onToggleAutoRestartOnBoot = viewModel::toggleAutoRestartOnBoot,
                                 onOpenBatterySettings = {
                                     runCatching {
@@ -478,6 +490,7 @@ fun NetSwitchRootScreen(
                                         viewModel.lockFirewallNow()
                                     }
                                 },
+                                onDismissBanner = viewModel::clearBannerMessage,
                             )
                         }
                         composable(ROUTE_MONITOR) {

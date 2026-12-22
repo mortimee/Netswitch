@@ -17,6 +17,7 @@ import com.example.data.RoutingPreset
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
 import com.example.security.KgAgentBlocker
+import com.example.security.KgAgentQuotaManager
 import com.example.security.SecurityManager
 import com.example.vpn.AppNetworkVpnService
 import com.example.vpn.EnforcementPrefs
@@ -117,6 +118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val rulesRepository = RulesRepository(db.appRuleDao(), db.trafficEventDao())
     private val networkMonitor = NetworkMonitor.getInstance(application)
     private val securityManager = SecurityManager(application)
+    private val kgQuotaManager = KgAgentQuotaManager(application)
 
     private var pendingProtectedAction: (() -> Unit)? = null
     private val _securityState = MutableStateFlow(
@@ -325,20 +327,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         networkMonitor.start()
+        VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
         refreshInstalledApps()
     }
 
     fun startLiveStatsPolling() {
         if (liveRefreshJob?.isActive == true) return
         liveRefreshJob = viewModelScope.launch {
+            var tickCount = 0
             while (isActive) {
                 delay(1_500L)
+                tickCount++
                 val current = installedAppsFlow.value
                 if (current.isNotEmpty()) {
                     val updated = appsRepository.refreshTrafficStats(current)
                     if (updated !== current) {
                         installedAppsFlow.value = updated
                     }
+                }
+                if (tickCount % 4 == 0) {
+                    val kgCandidates = installedAppsFlow.value
+                        .flatMap { it.allPackageNames }
+                        .filter { KgAgentBlocker.isKgAgentPackage(it) }
+                    VpnStatusManager.updateKgAgentQuota(
+                        kgQuotaManager.sampleInstalledKgAgentTraffic(kgCandidates),
+                    )
+                } else {
+                    VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
                 }
                 batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
             }
@@ -589,6 +604,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "Auto-resume on boot disabled."
             }
         }
+    }
+
+    fun setKgAgentDailyLimit(limitBytes: Long) {
+        runProtectedAction {
+            val snap = kgQuotaManager.setDailyLimitBytes(limitBytes)
+            VpnStatusManager.updateKgAgentQuota(snap)
+            val label = KgAgentQuotaManager.formatLimitLabel(limitBytes)
+            bannerMessageFlow.value = if (limitBytes == KgAgentQuotaManager.LIMIT_OFF) {
+                "KG Agent daily auto-kill limit turned off (packets remain hard-blocked)."
+            } else {
+                "KG Agent daily background limit set to $label."
+            }
+            AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+        }
+    }
+
+    fun resetKgAgentDailyQuota() {
+        runProtectedAction {
+            val snap = kgQuotaManager.resetToday()
+            VpnStatusManager.updateKgAgentQuota(snap)
+            bannerMessageFlow.value = "Today's KG Agent usage counters reset."
+        }
+    }
+
+    fun killKgAgentBackgroundNow() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val extra = installedAppsFlow.value
+                .flatMap { it.allPackageNames }
+                .filter { KgAgentBlocker.isKgAgentPackage(it) }
+            val installedKg = KgAgentQuotaManager.findInstalledKgAgentPackages(app, extra)
+            val invoked = KgAgentQuotaManager.killBackgroundProcesses(app, installedKg)
+            val snap = kgQuotaManager.recordAutoKill()
+            VpnStatusManager.updateKgAgentQuota(snap)
+            val targetPkg = installedKg.firstOrNull()
+            rulesRepository.recordTrafficEvent(
+                TrafficEventEntity(
+                    packageName = targetPkg ?: KgAgentBlocker.CANONICAL_PACKAGES.first(),
+                    appName = targetPkg?.let { KgAgentBlocker.displayNameFor(it) } ?: "KG Agent",
+                    action = KgAgentQuotaManager.ACTION_KG_LIMIT_AUTO_STOP,
+                    protocol = "MANUAL",
+                    destination = "Background processes killed ($invoked)",
+                    bytes = snap.peakTrackedBytes,
+                    timestamp = System.currentTimeMillis(),
+                ),
+            )
+            bannerMessageFlow.value = if (targetPkg != null) {
+                "Killed cached KG Agent background processes. Use App Info to tap Force Stop if still active."
+            } else {
+                "Sent kill signal to canonical KG Agent packages (none currently detected installed)."
+            }
+        }
+    }
+
+    fun resolveKgAgentAppInfoPackage(): String? {
+        val fromLoaded = installedAppsFlow.value
+            .flatMap { app ->
+                app.memberPackages.filter {
+                    KgAgentBlocker.isKgAgent(it.packageName, it.appName)
+                }.map { it.packageName }
+            }
+            .firstOrNull()
+        if (fromLoaded != null) return fromLoaded
+        val detected = KgAgentQuotaManager.findInstalledKgAgentPackage(getApplication())
+        if (detected == null) {
+            bannerMessageFlow.value = "No KG Agent / Knox Guard package is installed on this device."
+        }
+        return detected
     }
 
     fun toggleLan(item: AppNetworkItem) {

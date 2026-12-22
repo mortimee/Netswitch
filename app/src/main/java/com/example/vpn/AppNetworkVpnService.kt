@@ -24,7 +24,10 @@ import com.example.data.DeviceNetworkState
 import com.example.data.NetSwitchDatabase
 import com.example.data.NetworkMonitor
 import com.example.data.RulesRepository
+import com.example.data.TrafficEventEntity
 import com.example.security.KgAgentBlocker
+import com.example.security.KgAgentQuotaManager
+import com.example.security.KgAgentQuotaSnapshot
 import com.example.security.SecurityManager
 import com.example.tile.NetSwitchTileService
 import kotlinx.coroutines.CoroutineScope
@@ -41,6 +44,8 @@ import kotlinx.coroutines.launch
 class AppNetworkVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var quotaMonitorJob: Job? = null
+    private val quotaTriggerLock = Any()
 
     private var tunInterface: ParcelFileDescriptor? = null
     private var forwarder: TunPacketForwarder? = null
@@ -52,6 +57,7 @@ class AppNetworkVpnService : VpnService() {
 
     private lateinit var networkMonitor: NetworkMonitor
     private lateinit var rulesRepository: RulesRepository
+    private lateinit var kgQuotaManager: KgAgentQuotaManager
 
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -80,6 +86,9 @@ class AppNetworkVpnService : VpnService() {
         networkMonitor.start()
         val db = NetSwitchDatabase.getInstance(this)
         rulesRepository = RulesRepository(db.appRuleDao(), db.trafficEventDao())
+        kgQuotaManager = KgAgentQuotaManager(this)
+        KgAgentQuotaManager.ensureAlertChannel(this)
+        VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
         createNotificationChannel()
         registerPackageReceiver()
     }
@@ -138,6 +147,7 @@ class AppNetworkVpnService : VpnService() {
             lastSignature = null
             reloadTrigger.value += 1
         }
+        startQuotaMonitorIfNeeded()
         return START_STICKY
     }
 
@@ -158,6 +168,8 @@ class AppNetworkVpnService : VpnService() {
         teardownTunnel()
         monitorJob?.cancel()
         monitorJob = null
+        quotaMonitorJob?.cancel()
+        quotaMonitorJob = null
         serviceScope.cancel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
@@ -173,6 +185,8 @@ class AppNetworkVpnService : VpnService() {
             EnforcementPrefs.setShieldDesired(this, false)
             EnforcementPrefs.cancelWatchdog(this)
         }
+        quotaMonitorJob?.cancel()
+        quotaMonitorJob = null
         teardownTunnel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
@@ -267,6 +281,13 @@ class AppNetworkVpnService : VpnService() {
                     }
                 }
             },
+            onKgAgentPacketBlocked = { pkg, bytes ->
+                serviceScope.launch {
+                    val snap = kgQuotaManager.recordBlockedBytes(bytes)
+                    VpnStatusManager.updateKgAgentQuota(snap)
+                    evaluateKgQuotaEnforcement(snap, triggerPackage = pkg)
+                }
+            },
         )
         forwarder = newForwarder
         newForwarder.start()
@@ -341,6 +362,76 @@ class AppNetworkVpnService : VpnService() {
         forwarder = null
         runCatching { tunInterface?.close() }
         tunInterface = null
+    }
+
+    private fun startQuotaMonitorIfNeeded() {
+        if (quotaMonitorJob?.isActive == true) return
+        quotaMonitorJob = serviceScope.launch {
+            while (true) {
+                runCatching {
+                    val snap = kgQuotaManager.sampleInstalledKgAgentTraffic()
+                    VpnStatusManager.updateKgAgentQuota(snap)
+                    evaluateKgQuotaEnforcement(snap, triggerPackage = null)
+                }
+                delay(QUOTA_SAMPLE_INTERVAL_MS)
+            }
+        }
+    }
+
+    private suspend fun evaluateKgQuotaEnforcement(
+        snapshot: KgAgentQuotaSnapshot,
+        triggerPackage: String?,
+    ) {
+        val now = System.currentTimeMillis()
+        val updatedSnapshot: KgAgentQuotaSnapshot?
+        val installedKg: List<String>
+        synchronized(quotaTriggerLock) {
+            val latest = kgQuotaManager.snapshot(now)
+            if (!KgAgentQuotaManager.shouldTriggerAutoStop(
+                    limitBytes = latest.dailyLimitBytes,
+                    osDeltaBytes = latest.todayOsDeltaBytes,
+                    blockedBytes = latest.todayBlockedBytes,
+                    lastKillMs = latest.lastKillTimestampMs,
+                    nowMs = now,
+                )
+            ) {
+                return
+            }
+            installedKg = KgAgentQuotaManager.findInstalledKgAgentPackages(
+                context = this,
+                extraCandidates = listOfNotNull(triggerPackage),
+            )
+            KgAgentQuotaManager.killBackgroundProcesses(this, installedKg)
+            updatedSnapshot = kgQuotaManager.recordAutoKill(now)
+        }
+
+        val finalSnap = updatedSnapshot ?: snapshot
+        VpnStatusManager.updateKgAgentQuota(finalSnap)
+
+        if (EnforcementPrefs.isKgAgentHardBlockEnabled(this)) {
+            rulesRepository.ensureKgAgentHardBlockRules(emptyList())
+        }
+
+        val targetPkg = installedKg.firstOrNull()
+        KgAgentQuotaManager.postLimitExceededNotification(
+            context = this,
+            targetPkg = targetPkg,
+            osDeltaBytes = finalSnap.todayOsDeltaBytes,
+            blockedBytes = finalSnap.todayBlockedBytes,
+            limitBytes = finalSnap.dailyLimitBytes,
+        )
+
+        rulesRepository.recordTrafficEvent(
+            TrafficEventEntity(
+                packageName = targetPkg ?: KgAgentBlocker.CANONICAL_PACKAGES.first(),
+                appName = targetPkg?.let { KgAgentBlocker.displayNameFor(it) } ?: "KG Agent",
+                action = KgAgentQuotaManager.ACTION_KG_LIMIT_AUTO_STOP,
+                protocol = "QUOTA",
+                destination = "Daily limit ${KgAgentQuotaManager.formatLimitLabel(finalSnap.dailyLimitBytes)}",
+                bytes = finalSnap.peakTrackedBytes,
+                timestamp = now,
+            ),
+        )
     }
 
     private fun startForegroundCompat(text: String) {
@@ -452,6 +543,7 @@ class AppNetworkVpnService : VpnService() {
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
         const val ACTION_REFRESH_NOTIFICATION = "com.example.vpn.ACTION_REFRESH_NOTIFICATION"
         const val ACTION_RELOAD_RULES = "com.example.vpn.ACTION_RELOAD_RULES"
+        private const val QUOTA_SAMPLE_INTERVAL_MS = 15_000L
 
         fun startService(context: Context) {
             EnforcementPrefs.setShieldDesired(context, true)

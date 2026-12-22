@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -33,7 +35,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -42,13 +48,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.RoutingPreset
+import com.example.security.KgAgentQuotaManager
 import com.example.ui.AppsUiState
 import com.example.ui.SecurityUiState
+import com.example.ui.components.formatTimeShort
 import com.example.ui.theme.LocalNetSwitchColors
 
 @Composable
@@ -57,11 +67,16 @@ fun ProfilesScreen(
     securityState: SecurityUiState,
     onApplyPreset: (RoutingPreset) -> Unit,
     onToggleKgAgentHardBlock: (Boolean) -> Unit,
+    onSetKgAgentDailyLimit: (Long) -> Unit,
+    onResetKgAgentDailyQuota: () -> Unit,
+    onKillKgAgentBackgroundNow: () -> Unit,
+    onOpenKgAgentAppInfo: () -> Unit,
     onToggleAutoRestartOnBoot: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
     onOpenManagePassword: () -> Unit,
     onToggleLock: () -> Unit,
+    onDismissBanner: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalNetSwitchColors.current
@@ -90,6 +105,27 @@ fun ProfilesScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            if (uiState.statusBannerMessage != null) {
+                item(key = "status_banner") {
+                    Surface(
+                        onClick = onDismissBanner,
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profiles_status_banner"),
+                    ) {
+                        Text(
+                            text = uiState.statusBannerMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        )
+                    }
                 }
             }
 
@@ -168,6 +204,10 @@ fun ProfilesScreen(
                 KgAgentHardBlockCard(
                     uiState = uiState,
                     onToggleKgAgentHardBlock = onToggleKgAgentHardBlock,
+                    onSetKgAgentDailyLimit = onSetKgAgentDailyLimit,
+                    onResetKgAgentDailyQuota = onResetKgAgentDailyQuota,
+                    onKillKgAgentBackgroundNow = onKillKgAgentBackgroundNow,
+                    onOpenKgAgentAppInfo = onOpenKgAgentAppInfo,
                 )
             }
 
@@ -199,10 +239,23 @@ fun ProfilesScreen(
 private fun KgAgentHardBlockCard(
     uiState: AppsUiState,
     onToggleKgAgentHardBlock: (Boolean) -> Unit,
+    onSetKgAgentDailyLimit: (Long) -> Unit,
+    onResetKgAgentDailyQuota: () -> Unit,
+    onKillKgAgentBackgroundNow: () -> Unit,
+    onOpenKgAgentAppInfo: () -> Unit,
 ) {
     val semantic = LocalNetSwitchColors.current
     val active = uiState.kgAgentHardBlockEnabled
+    val quota = uiState.vpnState.kgAgentQuota
     val accent = if (active) semantic.blockRed else MaterialTheme.colorScheme.onSurfaceVariant
+    val limitLabel = KgAgentQuotaManager.formatLimitLabel(quota.dailyLimitBytes)
+    val osText = KgAgentQuotaManager.formatBytesShort(quota.todayOsDeltaBytes)
+    val blockedText = KgAgentQuotaManager.formatBytesShort(quota.todayBlockedBytes)
+    val progressColor = when {
+        quota.isExceeded -> semantic.blockRed
+        quota.progressFraction >= 0.7f -> semantic.bypassOrange
+        else -> semantic.allowGreen
+    }
 
     Card(
         modifier = Modifier
@@ -255,7 +308,7 @@ private fun KgAgentHardBlockCard(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Blocks Samsung KG Agent / Knox Guard (com.samsung.android.kgclient, com.samsung.android.app.knoxguard) from sending or receiving any IPv4, IPv6, Wi-Fi, Mobile Data, or LAN traffic — even after Reset All to Auto.",
+                text = "Blocks Samsung KG Agent / Knox Guard (com.samsung.android.kgclient, com.samsung.android.app.knoxguard) with instant TCP RST & ICMP/ICMPv6 rejects — even after Reset All to Auto.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -264,6 +317,152 @@ private fun KgAgentHardBlockCard(
                 text = "Detected on device: ${uiState.detectedKgAgentCount} • Packets dropped: ${uiState.vpnState.kgAgentPacketsBlocked}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Daily Background Data Limit",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = (if (quota.isExceeded) semantic.blockRed else progressColor).copy(alpha = 0.16f),
+                ) {
+                    Text(
+                        text = if (quota.isExceeded) "LIMIT HIT • $limitLabel" else limitLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = progressColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { quota.progressFraction },
+                color = progressColor,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .testTag("kg_agent_quota_progress"),
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Today OS BG: $osText • Blocked attempts: $blockedText",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            val lastKillText = if (quota.lastKillTimestampMs > 0L) {
+                " • Last: ${formatTimeShort(quota.lastKillTimestampMs)}"
+            } else {
+                ""
+            }
+            Text(
+                text = "Auto-kills today: ${quota.killsToday}$lastKillText",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KgAgentQuotaManager.LIMIT_OPTIONS.forEach { optionBytes ->
+                    val selected = quota.dailyLimitBytes == optionBytes
+                    val optionLabel = KgAgentQuotaManager.formatLimitLabel(optionBytes)
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onSetKgAgentDailyLimit(optionBytes) },
+                        label = {
+                            Text(
+                                text = optionLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = semantic.blockRed.copy(alpha = 0.2f),
+                            selectedLabelColor = semantic.blockRed,
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("kg_limit_chip_${optionBytes}"),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onKillKgAgentBackgroundNow,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = semantic.blockRed.copy(alpha = 0.18f),
+                        contentColor = semantic.blockRed,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("kg_kill_bg_now_button"),
+                ) {
+                    Text(
+                        text = "Kill BG Now",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onResetKgAgentDailyQuota,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("kg_reset_quota_button"),
+                ) {
+                    Text(
+                        text = "Reset Today",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onOpenKgAgentAppInfo,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("kg_open_app_info_button"),
+            ) {
+                Text(
+                    text = "App Info / Force Stop",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "When the daily limit is exceeded, NetSwitch kills cached background processes and sends an alert. Android does not allow non-root apps to silently run system Force Stop — tap App Info to force-stop and disable native Background Data.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

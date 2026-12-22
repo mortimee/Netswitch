@@ -210,7 +210,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
         "ROUTED_MOBILE" -> semantic.mobileAccent
         "ROUTED_LAN", "ROUTED_INTERNET" -> semantic.allowGreen
         "BLOCKED_LAN" -> semantic.bypassOrange
-        "BLOCKED_KG_AGENT" -> semantic.blockRed
+        "BLOCKED_KG_AGENT", "KG_LIMIT_AUTO_STOP" -> semantic.blockRed
         else -> semantic.blockedAccent
     }
     val badgeText = when (event.action) {
@@ -219,6 +219,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
         "ROUTED_INTERNET" -> "INTERNET ALLOWED"
         "BLOCKED_LAN" -> "LAN BLOCKED"
         "BLOCKED_KG_AGENT" -> "KG AGENT BLOCKED"
+        "KG_LIMIT_AUTO_STOP" -> "AUTO-STOP TRIGGERED"
         "BLOCKED_MOBILE_LEAK" -> "MOBILE BLOCKED"
         "BLOCKED_WIFI_LEAK" -> "WI-FI BLOCKED"
         else -> "OFFLINE BLOCKED"
