@@ -135,16 +135,35 @@ class RulesRepository(
         )
     }
 
-    suspend fun ensureKgAgentHardBlockRules(apps: List<InstalledAppInfo>): Int {
+    suspend fun ensureKgAgentHardBlockRules(
+        apps: List<InstalledAppInfo>,
+        customPackages: Set<String> = emptySet(),
+    ): Int {
         val now = System.currentTimeMillis()
+        val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customPackages)
         val rulesByPkg = LinkedHashMap<String, AppRuleEntity>()
         for (rule in KgAgentBlocker.canonicalHardBlockRules(now)) {
             rulesByPkg[rule.packageName] = rule
         }
+        for (rawPkg in customPackages) {
+            val pkg = rawPkg.trim()
+            if (pkg.isNotEmpty() && pkg !in rulesByPkg) {
+                rulesByPkg[pkg] = KgAgentBlocker.createHardBlockRule(
+                    packageName = pkg,
+                    appName = if (KgAgentBlocker.isKgAgentPackage(pkg)) {
+                        KgAgentBlocker.displayNameFor(pkg)
+                    } else {
+                        pkg
+                    },
+                    uid = -1,
+                    nowMs = now,
+                )
+            }
+        }
         for (app in apps) {
             if (app.memberPackages.isNotEmpty()) {
                 for (member in app.memberPackages) {
-                    if (KgAgentBlocker.isKgAgent(member.packageName, member.appName)) {
+                    if (KgAgentBlocker.isHardBlocked(member.packageName, member.appName, normalizedCustom)) {
                         rulesByPkg[member.packageName] = KgAgentBlocker.createHardBlockRule(
                             packageName = member.packageName,
                             appName = member.appName,
@@ -153,7 +172,7 @@ class RulesRepository(
                         )
                     }
                 }
-            } else if (KgAgentBlocker.isKgAgent(app.packageName, app.appName)) {
+            } else if (KgAgentBlocker.isHardBlocked(app.packageName, app.appName, normalizedCustom)) {
                 rulesByPkg[app.packageName] = KgAgentBlocker.createHardBlockRule(
                     packageName = app.packageName,
                     appName = app.appName,
@@ -169,15 +188,20 @@ class RulesRepository(
         return rules.size
     }
 
+    suspend fun removeRuleForPackage(packageName: String) {
+        appRuleDao.deleteRule(packageName)
+    }
+
     suspend fun applyPreset(
         preset: RoutingPreset,
         apps: List<InstalledAppInfo>,
         preserveKgAgentBlock: Boolean = true,
+        customHardBlockedPackages: Set<String> = emptySet(),
     ): Int {
         if (preset == RoutingPreset.RESET_AUTO) {
             appRuleDao.clearAllRules()
             if (preserveKgAgentBlock) {
-                ensureKgAgentHardBlockRules(apps)
+                ensureKgAgentHardBlockRules(apps, customHardBlockedPackages)
             }
             return apps.size
         }

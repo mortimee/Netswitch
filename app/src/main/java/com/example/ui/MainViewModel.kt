@@ -92,6 +92,7 @@ data class AppsUiState(
     val bypassCount: Int = 0,
     val detectedKgAgentCount: Int = 0,
     val kgAgentHardBlockEnabled: Boolean = true,
+    val customHardBlockedPackages: Set<String> = emptySet(),
     val autoRestartOnBootEnabled: Boolean = true,
     val isIgnoringBatteryOptimizations: Boolean = false,
     val isWhitelistMode: Boolean = false,
@@ -151,6 +152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val showSystemAppsFlow = MutableStateFlow(prefs.getBoolean(KEY_SHOW_SYSTEM, true))
     private val bannerMessageFlow = MutableStateFlow<String?>(null)
     private val kgAgentHardBlockFlow = MutableStateFlow(EnforcementPrefs.isKgAgentHardBlockEnabled(application))
+    private val customHardBlockedFlow = MutableStateFlow(EnforcementPrefs.getCustomHardBlockedPackages(application))
     private val autoRestartBootFlow = MutableStateFlow(EnforcementPrefs.isAutoRestartOnBootEnabled(application))
     private val batteryUnrestrictedFlow = MutableStateFlow(EnforcementPrefs.isIgnoringBatteryOptimizations(application))
     private val selectedProfileScopeFlow = MutableStateFlow(FirewallProfileScope.MAIN_PROFILE)
@@ -161,14 +163,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val selectedScope: FirewallProfileScope,
         val status: AndroidProfileStatus,
         val crossApps: List<CrossProfileAppEntry>,
+        val customHardBlocked: Set<String>,
     )
 
     private val profileUiParamsFlow = combine(
         selectedProfileScopeFlow,
         profileStatusFlow,
         crossProfileAppsFlow,
-    ) { scope, status, apps ->
-        ProfileUiParams(scope, status, apps)
+        customHardBlockedFlow,
+    ) { scope, status, apps, customBlocked ->
+        ProfileUiParams(scope, status, apps, customBlocked)
     }
 
     private data class EnforcementUiParams(
@@ -220,14 +224,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) { loading, installed, ruleEntities, params, (netState, vpnState) ->
         val queryTrimmed = params.query.trim()
         val kgHardBlockOn = params.enforcement.kgHardBlock
+        val customHardBlocked = params.enforcement.profile.customHardBlocked
+        val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customHardBlocked)
 
         val items = installed.map { app ->
             val entity = app.allPackageNames.asSequence()
                 .mapNotNull { ruleEntities[it] }
                 .firstOrNull()
 
-            val isKgEntry = KgAgentBlocker.isKgAgent(app.packageName, app.appName) ||
-                app.memberPackages.any { KgAgentBlocker.isKgAgent(it.packageName, it.appName) }
+            val isKgEntry = KgAgentBlocker.isHardBlocked(app.packageName, app.appName, normalizedCustom) ||
+                app.memberPackages.any { KgAgentBlocker.isHardBlocked(it.packageName, it.appName, normalizedCustom) }
             val hardBlockedKg = kgHardBlockOn && isKgEntry
 
             val allowLan = if (hardBlockedKg) false else (entity?.allowLan ?: true)
@@ -326,6 +332,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             bypassCount = bypassCount,
             detectedKgAgentCount = detectedKgCount,
             kgAgentHardBlockEnabled = params.enforcement.kgHardBlock,
+            customHardBlockedPackages = customHardBlocked,
             autoRestartOnBootEnabled = params.enforcement.autoRestartBoot,
             isIgnoringBatteryOptimizations = params.enforcement.batteryUnrestricted,
             isWhitelistMode = params.isWhitelist,
@@ -416,7 +423,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedProfileScopeFlow.value = FirewallProfileScope.SECURE_FOLDER
             }
             if (EnforcementPrefs.isKgAgentHardBlockEnabled(getApplication())) {
-                rulesRepository.ensureKgAgentHardBlockRules(loaded)
+                rulesRepository.ensureKgAgentHardBlockRules(loaded, customHardBlockedFlow.value)
                 AppNetworkVpnService.reloadRulesIfRunning(getApplication())
             }
             batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
@@ -637,12 +644,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             kgAgentHardBlockFlow.value = enabled
             viewModelScope.launch {
                 if (enabled) {
-                    rulesRepository.ensureKgAgentHardBlockRules(installedAppsFlow.value)
-                    bannerMessageFlow.value = "KG Agent hard-block enabled on Wi-Fi, Mobile Data, LAN & VPN bypass."
+                    rulesRepository.ensureKgAgentHardBlockRules(
+                        installedAppsFlow.value,
+                        customHardBlockedFlow.value,
+                    )
+                    bannerMessageFlow.value = "Hard-block enabled on Wi-Fi, Mobile Data, LAN & VPN bypass."
                 } else {
-                    bannerMessageFlow.value = "KG Agent hard-block disabled."
+                    bannerMessageFlow.value = "Hard-block disabled."
                 }
                 AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            }
+        }
+    }
+
+    fun addCustomHardBlockedPackages(
+        packageNames: Collection<String>,
+        displayLabel: String? = null,
+    ) {
+        val cleaned = packageNames.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+        if (cleaned.isEmpty()) return
+        runProtectedAction {
+            val updated = EnforcementPrefs.addCustomHardBlockedPackages(getApplication(), cleaned)
+            customHardBlockedFlow.value = updated
+            viewModelScope.launch {
+                if (EnforcementPrefs.isKgAgentHardBlockEnabled(getApplication())) {
+                    rulesRepository.ensureKgAgentHardBlockRules(installedAppsFlow.value, updated)
+                }
+                AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+                val name = displayLabel?.takeIf { it.isNotBlank() } ?: cleaned.first()
+                bannerMessageFlow.value = if (cleaned.size > 1) {
+                    "Added ${cleaned.size} packages from $name to Hard Block."
+                } else {
+                    "Added $name to Hard Block."
+                }
+            }
+        }
+    }
+
+    fun removeCustomHardBlockedPackage(packageName: String) {
+        runProtectedAction {
+            val updated = EnforcementPrefs.removeCustomHardBlockedPackage(getApplication(), packageName)
+            customHardBlockedFlow.value = updated
+            viewModelScope.launch {
+                rulesRepository.removeRuleForPackage(packageName)
+                AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+                bannerMessageFlow.value = "Removed $packageName from Hard Block."
             }
         }
     }
@@ -773,10 +819,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAppNetworkMode(app: InstalledAppInfo, mode: NetworkMode) {
-        val isKg = KgAgentBlocker.isKgAgent(app.packageName, app.appName) ||
-            app.memberPackages.any { KgAgentBlocker.isKgAgent(it.packageName, it.appName) }
-        if (kgAgentHardBlockFlow.value && isKg) {
-            bannerMessageFlow.value = "KG Agent is hard-blocked on all networks. Manage this in Profiles."
+        val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customHardBlockedFlow.value)
+        val isHardBlocked = KgAgentBlocker.isHardBlocked(app.packageName, app.appName, normalizedCustom) ||
+            app.memberPackages.any { KgAgentBlocker.isHardBlocked(it.packageName, it.appName, normalizedCustom) }
+        if (kgAgentHardBlockFlow.value && isHardBlocked) {
+            bannerMessageFlow.value = "This app is hard-blocked on all networks. Manage this list in Profiles."
             return
         }
         runProtectedAction {
@@ -797,6 +844,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     preset = preset,
                     apps = installedAppsFlow.value,
                     preserveKgAgentBlock = preserveKg,
+                    customHardBlockedPackages = customHardBlockedFlow.value,
                 )
                 AppNetworkVpnService.reloadRulesIfRunning(getApplication())
                 bannerMessageFlow.value = when (preset) {

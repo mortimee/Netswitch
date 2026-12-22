@@ -20,9 +20,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DataSaverOn
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.Lock
@@ -40,6 +42,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -47,6 +50,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,11 +61,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.InstalledAppsRepository
 import com.example.data.RoutingPreset
 import com.example.security.KgAgentQuotaManager
 import com.example.ui.AppsUiState
 import com.example.ui.SecurityUiState
+import com.example.ui.components.AddHardBlockAppDialog
 import com.example.ui.components.formatTimeShort
 import com.example.ui.theme.LocalNetSwitchColors
 
@@ -66,8 +76,11 @@ import com.example.ui.theme.LocalNetSwitchColors
 fun ProfilesScreen(
     uiState: AppsUiState,
     securityState: SecurityUiState,
+    appsRepository: InstalledAppsRepository? = null,
     onApplyPreset: (RoutingPreset) -> Unit,
     onToggleKgAgentHardBlock: (Boolean) -> Unit,
+    onAddCustomHardBlock: (Collection<String>, String?) -> Unit = { _, _ -> },
+    onRemoveCustomHardBlock: (String) -> Unit = {},
     onSetKgAgentDailyLimit: (Long) -> Unit,
     onResetKgAgentDailyQuota: () -> Unit,
     onKillKgAgentBackgroundNow: () -> Unit,
@@ -207,7 +220,10 @@ fun ProfilesScreen(
             item(key = "kg_agent_guard") {
                 KgAgentHardBlockCard(
                     uiState = uiState,
+                    appsRepository = appsRepository,
                     onToggleKgAgentHardBlock = onToggleKgAgentHardBlock,
+                    onAddCustomHardBlock = onAddCustomHardBlock,
+                    onRemoveCustomHardBlock = onRemoveCustomHardBlock,
                     onSetKgAgentDailyLimit = onSetKgAgentDailyLimit,
                     onResetKgAgentDailyQuota = onResetKgAgentDailyQuota,
                     onKillKgAgentBackgroundNow = onKillKgAgentBackgroundNow,
@@ -250,7 +266,10 @@ fun ProfilesScreen(
 @Composable
 private fun KgAgentHardBlockCard(
     uiState: AppsUiState,
+    appsRepository: InstalledAppsRepository?,
     onToggleKgAgentHardBlock: (Boolean) -> Unit,
+    onAddCustomHardBlock: (Collection<String>, String?) -> Unit,
+    onRemoveCustomHardBlock: (String) -> Unit,
     onSetKgAgentDailyLimit: (Long) -> Unit,
     onResetKgAgentDailyQuota: () -> Unit,
     onKillKgAgentBackgroundNow: () -> Unit,
@@ -259,6 +278,10 @@ private fun KgAgentHardBlockCard(
     val semantic = LocalNetSwitchColors.current
     val active = uiState.kgAgentHardBlockEnabled
     val quota = uiState.vpnState.kgAgentQuota
+    val customPackages = remember(uiState.customHardBlockedPackages) {
+        uiState.customHardBlockedPackages.sortedBy { it.lowercase() }
+    }
+    var showAddDialog by remember { mutableStateOf(false) }
     val accent = if (active) semantic.blockRed else MaterialTheme.colorScheme.onSurfaceVariant
     val limitLabel = KgAgentQuotaManager.formatLimitLabel(quota.dailyLimitBytes)
     val osText = KgAgentQuotaManager.formatBytesShort(quota.todayOsDeltaBytes)
@@ -320,16 +343,107 @@ private fun KgAgentHardBlockCard(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Blocks Samsung KG Agent / Knox Guard (com.samsung.android.kgclient, com.samsung.android.app.knoxguard) with instant TCP RST & ICMP/ICMPv6 rejects — even after Reset All to Auto.",
+                text = "Blocks Samsung KG Agent / Knox Guard plus any apps you add below with instant TCP RST & ICMP/ICMPv6 rejects — even after Reset All to Auto.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Detected on device: ${uiState.detectedKgAgentCount} • Packets dropped: ${uiState.vpnState.kgAgentPacketsBlocked}",
+                text = "KG detected: ${uiState.detectedKgAgentCount} • Custom added: ${customPackages.size} • Packets dropped: ${uiState.vpnState.kgAgentPacketsBlocked}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            if (customPackages.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    customPackages.forEach { pkg ->
+                        val resolvedLabel = remember(pkg, uiState.apps) {
+                            uiState.apps.firstOrNull { app ->
+                                app.info.packageName.equals(pkg, ignoreCase = true) ||
+                                    app.info.memberPackages.any { it.packageName.equals(pkg, ignoreCase = true) }
+                            }?.let { app ->
+                                app.info.memberPackages.firstOrNull {
+                                    it.packageName.equals(pkg, ignoreCase = true)
+                                }?.appName ?: app.info.appName
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, semantic.blockRed.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = resolvedLabel ?: pkg,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (resolvedLabel != null && !resolvedLabel.equals(pkg, ignoreCase = true)) {
+                                        Text(
+                                            text = pkg,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onRemoveCustomHardBlock(pkg) },
+                                    modifier = Modifier.testTag("remove_custom_hard_block_$pkg"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove $pkg from hard block",
+                                        tint = semantic.blockRed,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            if (appsRepository != null) {
+                OutlinedButton(
+                    onClick = { showAddDialog = true },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("add_custom_hard_block_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Add apps to hard block",
+                        tint = semantic.blockRed,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Add Apps to Hard Block",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = semantic.blockRed,
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -477,6 +591,17 @@ private fun KgAgentHardBlockCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+
+    if (showAddDialog && appsRepository != null) {
+        AddHardBlockAppDialog(
+            apps = uiState.apps,
+            customHardBlockedPackages = uiState.customHardBlockedPackages,
+            appsRepository = appsRepository,
+            onAddPackages = onAddCustomHardBlock,
+            onRemovePackage = onRemoveCustomHardBlock,
+            onDismiss = { showAddDialog = false },
+        )
     }
 }
 

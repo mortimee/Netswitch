@@ -109,18 +109,28 @@ object VpnStatusManager {
         rules: List<AppRuleEntity>,
         networkState: DeviceNetworkState,
         forceBlockKgAgent: Boolean = true,
+        customHardBlockedPackages: Set<String> = emptySet(),
     ): List<CapturedAppTarget> {
         val targets = mutableListOf<CapturedAppTarget>()
         val seenPackages = HashSet<String>()
+        val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customHardBlockedPackages)
 
         for (rule in rules) {
-            val isKg = forceBlockKgAgent && KgAgentBlocker.isKgAgent(rule.packageName, rule.appName)
-            if (isKg) {
+            val isHardBlocked = forceBlockKgAgent &&
+                KgAgentBlocker.isHardBlocked(rule.packageName, rule.appName, normalizedCustom)
+            if (isHardBlocked) {
                 if (seenPackages.add(rule.packageName)) {
+                    val label = rule.appName.ifBlank {
+                        if (KgAgentBlocker.isKgAgentPackage(rule.packageName)) {
+                            KgAgentBlocker.displayNameFor(rule.packageName)
+                        } else {
+                            rule.packageName
+                        }
+                    }
                     targets.add(
                         CapturedAppTarget(
                             packageName = rule.packageName,
-                            appName = rule.appName.ifBlank { KgAgentBlocker.displayNameFor(rule.packageName) },
+                            appName = label,
                             mode = NetworkMode.BLOCKED,
                             disposition = CaptureDisposition.BLOCK_OFFLINE,
                             allowLan = false,
@@ -231,7 +241,7 @@ object VpnStatusManager {
             }
         }
 
-        // Always inject canonical KG Agent packages even if DB rules were cleared or not yet seeded
+        // Always inject canonical KG Agent & custom hard-blocked packages even if DB rules were cleared
         if (forceBlockKgAgent) {
             for (pkg in KgAgentBlocker.CANONICAL_PACKAGES) {
                 if (seenPackages.add(pkg)) {
@@ -239,6 +249,25 @@ object VpnStatusManager {
                         CapturedAppTarget(
                             packageName = pkg,
                             appName = KgAgentBlocker.displayNameFor(pkg),
+                            mode = NetworkMode.BLOCKED,
+                            disposition = CaptureDisposition.BLOCK_OFFLINE,
+                            allowLan = false,
+                            isHardBlockedKgAgent = true,
+                        ),
+                    )
+                }
+            }
+            for (rawPkg in customHardBlockedPackages) {
+                val pkg = rawPkg.trim()
+                if (pkg.isNotEmpty() && seenPackages.add(pkg)) {
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = pkg,
+                            appName = if (KgAgentBlocker.isKgAgentPackage(pkg)) {
+                                KgAgentBlocker.displayNameFor(pkg)
+                            } else {
+                                pkg
+                            },
                             mode = NetworkMode.BLOCKED,
                             disposition = CaptureDisposition.BLOCK_OFFLINE,
                             allowLan = false,

@@ -67,10 +67,11 @@ class AppNetworkVpnService : VpnService() {
                 action == Intent.ACTION_PACKAGE_REMOVED
             ) {
                 val pkg = intent.data?.schemeSpecificPart
-                if (!pkg.isNullOrBlank() && KgAgentBlocker.isKgAgentPackage(pkg)) {
+                val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this@AppNetworkVpnService)
+                if (!pkg.isNullOrBlank() && KgAgentBlocker.isHardBlockedPackage(pkg, customHardBlocked)) {
                     serviceScope.launch {
                         if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
-                            rulesRepository.ensureKgAgentHardBlockRules(emptyList())
+                            rulesRepository.ensureKgAgentHardBlockRules(emptyList(), customHardBlocked)
                         }
                     }
                 }
@@ -131,7 +132,8 @@ class AppNetworkVpnService : VpnService() {
             val db = NetSwitchDatabase.getInstance(this)
             monitorJob = serviceScope.launch {
                 if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
-                    rulesRepository.ensureKgAgentHardBlockRules(emptyList())
+                    val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this@AppNetworkVpnService)
+                    rulesRepository.ensureKgAgentHardBlockRules(emptyList(), customHardBlocked)
                 }
                 combine(
                     db.appRuleDao().observeAllRules(),
@@ -199,10 +201,12 @@ class AppNetworkVpnService : VpnService() {
         netState: DeviceNetworkState,
     ) {
         val forceBlockKgAgent = EnforcementPrefs.isKgAgentHardBlockEnabled(this)
+        val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this)
         val capturedTargets = VpnStatusManager.computeCapturedTargets(
             rules = rules,
             networkState = netState,
             forceBlockKgAgent = forceBlockKgAgent,
+            customHardBlockedPackages = customHardBlocked,
         )
         val cellularAvailable = netState.cellularNetworkHandle != null
         VpnStatusManager.updateRuleSummary(
@@ -213,6 +217,7 @@ class AppNetworkVpnService : VpnService() {
 
         val signature = buildString {
             append(forceBlockKgAgent).append('|')
+            append(customHardBlocked.sorted().joinToString(",")).append('|')
             append(netState.wifiConnected).append('|')
             append(netState.cellularNetworkHandle?.toString() ?: "none").append('|')
             capturedTargets.forEach {
@@ -409,7 +414,8 @@ class AppNetworkVpnService : VpnService() {
         VpnStatusManager.updateKgAgentQuota(finalSnap)
 
         if (EnforcementPrefs.isKgAgentHardBlockEnabled(this)) {
-            rulesRepository.ensureKgAgentHardBlockRules(emptyList())
+            val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this)
+            rulesRepository.ensureKgAgentHardBlockRules(emptyList(), customHardBlocked)
         }
 
         val targetPkg = installedKg.firstOrNull()

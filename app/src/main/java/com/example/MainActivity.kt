@@ -456,6 +456,7 @@ fun NetSwitchRootScreen(
                             ProfilesScreen(
                                 uiState = uiState,
                                 securityState = securityState,
+                                appsRepository = viewModel.appsRepository,
                                 onApplyPreset = { preset ->
                                     viewModel.runProtectedAction {
                                         viewModel.applyPreset(preset)
@@ -463,6 +464,8 @@ fun NetSwitchRootScreen(
                                     }
                                 },
                                 onToggleKgAgentHardBlock = viewModel::toggleKgAgentHardBlock,
+                                onAddCustomHardBlock = viewModel::addCustomHardBlockedPackages,
+                                onRemoveCustomHardBlock = viewModel::removeCustomHardBlockedPackage,
                                 onSetKgAgentDailyLimit = viewModel::setKgAgentDailyLimit,
                                 onResetKgAgentDailyQuota = viewModel::resetKgAgentDailyQuota,
                                 onKillKgAgentBackgroundNow = viewModel::killKgAgentBackgroundNow,

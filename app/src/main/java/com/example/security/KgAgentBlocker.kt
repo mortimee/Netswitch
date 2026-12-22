@@ -44,6 +44,26 @@ object KgAgentBlocker {
         return LABEL_PATTERNS.any { normalizedLabel.contains(it) }
     }
 
+    fun normalizeCustomPackages(packages: Collection<String>): Set<String> =
+        packages.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toSet()
+
+    fun isHardBlockedPackage(
+        packageName: String,
+        customPackages: Set<String> = emptySet(),
+    ): Boolean {
+        if (isKgAgentPackage(packageName)) return true
+        if (customPackages.isEmpty()) return false
+        val normalized = packageName.trim().lowercase()
+        if (normalized.isEmpty()) return false
+        return customPackages.any { it.trim().lowercase() == normalized }
+    }
+
+    fun isHardBlocked(
+        packageName: String,
+        appLabel: String = "",
+        customPackages: Set<String> = emptySet(),
+    ): Boolean = isKgAgent(packageName, appLabel) || isHardBlockedPackage(packageName, customPackages)
+
     fun createHardBlockRule(
         packageName: String,
         appName: String,

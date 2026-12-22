@@ -17,6 +17,7 @@ object EnforcementPrefs {
     private const val PREFS_NAME = "netswitch_firewall_prefs"
     private const val KEY_SHIELD_DESIRED = "shield_desired_enabled"
     private const val KEY_KG_AGENT_HARD_BLOCK = "kg_agent_hard_block_enabled"
+    private const val KEY_CUSTOM_HARD_BLOCKED = "custom_hard_blocked_packages"
     private const val KEY_AUTO_RESTART_BOOT = "auto_restart_on_boot"
     private const val KEY_LAST_WATCHDOG_CHECK_MS = "last_watchdog_check_ms"
 
@@ -40,6 +41,44 @@ object EnforcementPrefs {
 
     fun setKgAgentHardBlockEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_KG_AGENT_HARD_BLOCK, enabled).commit()
+    }
+
+    fun getCustomHardBlockedPackages(context: Context): Set<String> {
+        val raw = prefs(context).getStringSet(KEY_CUSTOM_HARD_BLOCKED, emptySet()).orEmpty()
+        return raw.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet()
+    }
+
+    fun setCustomHardBlockedPackages(context: Context, packages: Set<String>) {
+        val cleaned = packages.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toHashSet()
+        prefs(context).edit().putStringSet(KEY_CUSTOM_HARD_BLOCKED, cleaned).commit()
+    }
+
+    fun addCustomHardBlockedPackage(context: Context, packageName: String): Set<String> {
+        val normalized = packageName.trim()
+        if (normalized.isEmpty()) return getCustomHardBlockedPackages(context)
+        val updated = HashSet(getCustomHardBlockedPackages(context))
+        updated.add(normalized)
+        prefs(context).edit().putStringSet(KEY_CUSTOM_HARD_BLOCKED, updated).commit()
+        return updated
+    }
+
+    fun addCustomHardBlockedPackages(context: Context, packageNames: Collection<String>): Set<String> {
+        val updated = HashSet(getCustomHardBlockedPackages(context))
+        for (pkg in packageNames) {
+            val trimmed = pkg.trim()
+            if (trimmed.isNotEmpty()) updated.add(trimmed)
+        }
+        prefs(context).edit().putStringSet(KEY_CUSTOM_HARD_BLOCKED, updated).commit()
+        return updated
+    }
+
+    fun removeCustomHardBlockedPackage(context: Context, packageName: String): Set<String> {
+        val normalized = packageName.trim().lowercase()
+        val updated = getCustomHardBlockedPackages(context)
+            .filterNot { it.lowercase() == normalized }
+            .toHashSet()
+        prefs(context).edit().putStringSet(KEY_CUSTOM_HARD_BLOCKED, updated).commit()
+        return updated
     }
 
     fun isAutoRestartOnBootEnabled(context: Context): Boolean =
