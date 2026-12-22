@@ -17,6 +17,9 @@ interface TrafficEventDao {
     @Query("DELETE FROM traffic_events")
     suspend fun clearEvents()
 
+    @Query("DELETE FROM traffic_events WHERE action IN ('BLOCKED_KG_AGENT', 'BLOCKED_LAN')")
+    suspend fun purgeSuppressedBlockedEvents()
+
     @Query("DELETE FROM traffic_events WHERE id NOT IN (SELECT id FROM traffic_events ORDER BY timestamp DESC LIMIT 200)")
     suspend fun trimOldEvents()
 }

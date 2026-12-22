@@ -365,6 +365,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         networkMonitor.start()
         VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
+        viewModelScope.launch {
+            rulesRepository.purgeSuppressedBlockedEvents()
+        }
         refreshInstalledApps()
     }
 

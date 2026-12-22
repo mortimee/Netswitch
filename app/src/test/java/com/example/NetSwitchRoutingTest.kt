@@ -353,6 +353,58 @@ class NetSwitchRoutingTest {
         assertEquals(null, IpPacketParser.buildRejectReply(pktV6, pktV6.size, parsedV6))
     }
 
+    @Test
+    fun shouldLogBlockedEvent_suppressesKgAgentAndBlockedLocalPackets() {
+        // KG Agent / hard-blocked KG packages must not emit packet log rows
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
+                action = "BLOCKED_KG_AGENT",
+                isKgAgent = true,
+                isLocalDestination = false,
+                packageName = "com.samsung.android.kgclient",
+            ),
+        )
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
+                action = "BLOCKED_OFFLINE",
+                isKgAgent = false,
+                isLocalDestination = false,
+                packageName = "com.samsung.android.app.knoxguard",
+            ),
+        )
+        // Blocked LAN / local destination packets must not emit packet log rows
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
+                action = "BLOCKED_LAN",
+                isKgAgent = false,
+                isLocalDestination = true,
+                packageName = "com.android.chrome",
+            ),
+        )
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
+                action = "BLOCKED_OFFLINE",
+                isKgAgent = false,
+                isLocalDestination = true,
+                packageName = "com.example.app",
+            ),
+        )
+        // Regular remote blocked packets remain logged
+        assertEquals(
+            true,
+            com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
+                action = "BLOCKED_OFFLINE",
+                isKgAgent = false,
+                isLocalDestination = false,
+                packageName = "com.example.app",
+            ),
+        )
+    }
+
     private fun verifyOnesComplement(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i = offset

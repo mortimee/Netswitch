@@ -278,8 +278,14 @@ class RulesRepository(
     }
 
     suspend fun recordTrafficEvent(event: TrafficEventEntity) {
+        if (event.action == "BLOCKED_KG_AGENT" || event.action == "BLOCKED_LAN") return
+        if (event.action.startsWith("BLOCKED_") && KgAgentBlocker.isKgAgent(event.packageName, event.appName)) return
         trafficEventDao.insertEvent(event)
         trafficEventDao.trimOldEvents()
+    }
+
+    suspend fun purgeSuppressedBlockedEvents() {
+        trafficEventDao.purgeSuppressedBlockedEvents()
     }
 
     suspend fun clearTrafficEvents() {

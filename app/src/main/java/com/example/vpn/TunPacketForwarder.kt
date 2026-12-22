@@ -240,13 +240,22 @@ class TunPacketForwarder(
             NetworkMode.BLOCKED -> "BLOCKED_OFFLINE"
             NetworkMode.AUTO -> "BLOCKED"
         }
-        emitThrottledEvent(
-            target = target,
-            action = action,
-            protocol = "${formatProtocolLabel(packet)}$rejectTag",
-            destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
-            bytes = packet.totalLength.toLong(),
-        )
+        val isLocal = IpPacketParser.isLanAddress(packet.dstIpBytes)
+        if (shouldLogBlockedEvent(
+                action = action,
+                isKgAgent = isKgAgent,
+                isLocalDestination = isLocal,
+                packageName = target.packageName,
+            )
+        ) {
+            emitThrottledEvent(
+                target = target,
+                action = action,
+                protocol = "${formatProtocolLabel(packet)}$rejectTag",
+                destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
+                bytes = packet.totalLength.toLong(),
+            )
+        }
     }
 
     private fun forwardOverNetwork(
@@ -600,5 +609,22 @@ class TunPacketForwarder(
                 timestamp = now,
             ),
         )
+    }
+
+    companion object {
+        fun shouldLogBlockedEvent(
+            action: String,
+            isKgAgent: Boolean,
+            isLocalDestination: Boolean,
+            packageName: String = "",
+        ): Boolean {
+            if (isKgAgent || action == "BLOCKED_KG_AGENT" || KgAgentBlocker.isKgAgentPackage(packageName)) {
+                return false
+            }
+            if (action == "BLOCKED_LAN" || isLocalDestination) {
+                return false
+            }
+            return true
+        }
     }
 }
