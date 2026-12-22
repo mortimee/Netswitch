@@ -287,12 +287,15 @@ class AppNetworkVpnService : VpnService() {
                 }
             },
             onKgAgentPacketBlocked = { pkg, bytes ->
-                serviceScope.launch {
-                    val snap = kgQuotaManager.recordBlockedBytes(bytes)
-                    VpnStatusManager.updateKgAgentQuota(snap)
-                    evaluateKgQuotaEnforcement(snap, triggerPackage = pkg)
+                if (networkMonitor.state.value.isOnline) {
+                    serviceScope.launch {
+                        val snap = kgQuotaManager.recordBlockedBytes(bytes)
+                        VpnStatusManager.updateKgAgentQuota(snap)
+                        evaluateKgQuotaEnforcement(snap, triggerPackage = pkg)
+                    }
                 }
             },
+            isOnlineProvider = { networkMonitor.state.value.isOnline },
         )
         forwarder = newForwarder
         newForwarder.start()
@@ -374,9 +377,12 @@ class AppNetworkVpnService : VpnService() {
         quotaMonitorJob = serviceScope.launch {
             while (true) {
                 runCatching {
-                    val snap = kgQuotaManager.sampleInstalledKgAgentTraffic()
+                    val online = networkMonitor.state.value.isOnline
+                    val snap = kgQuotaManager.sampleInstalledKgAgentTraffic(recordDelta = online)
                     VpnStatusManager.updateKgAgentQuota(snap)
-                    evaluateKgQuotaEnforcement(snap, triggerPackage = null)
+                    if (online) {
+                        evaluateKgQuotaEnforcement(snap, triggerPackage = null)
+                    }
                 }
                 delay(QUOTA_SAMPLE_INTERVAL_MS)
             }

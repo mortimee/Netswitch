@@ -30,6 +30,7 @@ class TunPacketForwarder(
     private val onEvent: (TrafficEventEntity) -> Unit,
     private val onReaderDied: (() -> Unit)? = null,
     private val onKgAgentPacketBlocked: ((packageName: String, bytes: Long) -> Unit)? = null,
+    private val isOnlineProvider: () -> Boolean = { true },
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -220,13 +221,18 @@ class TunPacketForwarder(
         actionOverride: String? = null,
         isKgAgent: Boolean = false,
     ) {
-        VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent)
-        if (isKgAgent) {
-            onKgAgentPacketBlocked?.invoke(target.packageName, packet.totalLength.toLong())
-        }
+        val isOnline = isOnlineProvider()
         val rejectReply = IpPacketParser.buildRejectReply(rawBuffer, rawLength, packet)
         if (rejectReply != null) {
             writeToTun(tunOut, rejectReply)
+        }
+        // Do not count or log packets when the device has no Wi-Fi or mobile connection
+        if (!isOnline) {
+            return
+        }
+        VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent)
+        if (isKgAgent) {
+            onKgAgentPacketBlocked?.invoke(target.packageName, packet.totalLength.toLong())
         }
         val rejectTag = when {
             rejectReply == null -> ""
@@ -246,6 +252,7 @@ class TunPacketForwarder(
                 isKgAgent = isKgAgent,
                 isLocalDestination = isLocal,
                 packageName = target.packageName,
+                isDeviceOnline = isOnline,
             )
         ) {
             emitThrottledEvent(
@@ -617,7 +624,11 @@ class TunPacketForwarder(
             isKgAgent: Boolean,
             isLocalDestination: Boolean,
             packageName: String = "",
+            isDeviceOnline: Boolean = true,
         ): Boolean {
+            if (!isDeviceOnline) {
+                return false
+            }
             if (isKgAgent || action == "BLOCKED_KG_AGENT" || KgAgentBlocker.isKgAgentPackage(packageName)) {
                 return false
             }

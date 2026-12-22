@@ -390,7 +390,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .flatMap { it.allPackageNames }
                         .filter { KgAgentBlocker.isKgAgentPackage(it) }
                     VpnStatusManager.updateKgAgentQuota(
-                        kgQuotaManager.sampleInstalledKgAgentTraffic(kgCandidates),
+                        kgQuotaManager.sampleInstalledKgAgentTraffic(
+                            candidatePackages = kgCandidates,
+                            recordDelta = networkMonitor.state.value.isOnline,
+                        ),
                     )
                 } else {
                     VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())

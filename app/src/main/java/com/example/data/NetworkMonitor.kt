@@ -35,7 +35,10 @@ data class DeviceNetworkState(
         Build.MANUFACTURER?.takeIf { it.isNotBlank() }?.replaceFirstChar { it.uppercase() },
         Build.MODEL?.takeIf { it.isNotBlank() },
     ).joinToString(" ").ifBlank { "Android Device" },
-)
+) {
+    val isOnline: Boolean
+        get() = wifiConnected || mobileConnected
+}
 
 class NetworkMonitor(context: Context) {
     private val appContext = context.applicationContext

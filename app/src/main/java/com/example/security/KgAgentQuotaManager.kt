@@ -79,6 +79,7 @@ class KgAgentQuotaManager(private val context: Context) {
     fun sampleInstalledKgAgentTraffic(
         candidatePackages: Collection<String> = emptyList(),
         nowMs: Long = System.currentTimeMillis(),
+        recordDelta: Boolean = true,
     ): KgAgentQuotaSnapshot = synchronized(lock) {
         rollOverDayIfNeededLocked(nowMs)
         val pm = context.packageManager
@@ -104,11 +105,12 @@ class KgAgentQuotaManager(private val context: Context) {
                 val baselineKey = "$KEY_UID_BASELINE_PREFIX$uid"
                 val hasBaseline = prefs.contains(baselineKey)
                 val previous = if (hasBaseline) prefs.getLong(baselineKey, -1L) else -1L
-                val delta = computePositiveDelta(previous, currentTotal)
-                addedDelta += delta
+                if (recordDelta) {
+                    addedDelta += computePositiveDelta(previous, currentTotal)
+                }
                 editor.putLong(baselineKey, currentTotal)
             }
-            if (addedDelta > 0L) {
+            if (recordDelta && addedDelta > 0L) {
                 val updatedOs = prefs.getLong(KEY_TODAY_OS_DELTA_BYTES, 0L) + addedDelta
                 editor.putLong(KEY_TODAY_OS_DELTA_BYTES, updatedOs)
             }

@@ -393,7 +393,21 @@ class NetSwitchRoutingTest {
                 packageName = "com.example.app",
             ),
         )
-        // Regular remote blocked packets remain logged
+        // Offline device must not log blocked packets even for non-KG remote destinations
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
+                action = "BLOCKED_OFFLINE",
+                isKgAgent = false,
+                isLocalDestination = false,
+                packageName = "com.example.app",
+                isDeviceOnline = false,
+            ),
+        )
+        assertEquals(false, DeviceNetworkState(wifiConnected = false, mobileConnected = false).isOnline)
+        assertEquals(true, DeviceNetworkState(wifiConnected = true, mobileConnected = false).isOnline)
+        assertEquals(true, DeviceNetworkState(wifiConnected = false, mobileConnected = true).isOnline)
+        // Regular remote blocked packets remain logged while online
         assertEquals(
             true,
             com.example.vpn.TunPacketForwarder.shouldLogBlockedEvent(
@@ -401,6 +415,7 @@ class NetSwitchRoutingTest {
                 isKgAgent = false,
                 isLocalDestination = false,
                 packageName = "com.example.app",
+                isDeviceOnline = true,
             ),
         )
     }
