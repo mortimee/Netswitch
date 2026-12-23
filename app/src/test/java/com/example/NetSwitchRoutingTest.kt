@@ -655,6 +655,15 @@ class NetSwitchRoutingTest {
         )
     }
 
+    @Test
+    fun selectPreferredRefreshRate_prefers90HzThenLowestHigherThenHighestLower() {
+        assertEquals(90f, MainActivity.selectPreferredRefreshRate(listOf(60f, 90f, 120f)), 0.01f)
+        assertEquals(120f, MainActivity.selectPreferredRefreshRate(listOf(60f, 120f)), 0.01f)
+        assertEquals(60f, MainActivity.selectPreferredRefreshRate(listOf(60f)), 0.01f)
+        assertEquals(60f, MainActivity.selectPreferredRefreshRate(emptyList()), 0.01f)
+        assertEquals(89.9f, MainActivity.selectPreferredRefreshRate(listOf(60f, 89.9f, 120f)), 0.01f)
+    }
+
     private fun verifyOnesComplement(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i = offset

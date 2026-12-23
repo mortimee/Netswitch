@@ -133,7 +133,7 @@ class ProfileManager(context: Context) {
     }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
-        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+        if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
             return Bitmap.createScaledBitmap(drawable.bitmap, sizePx, sizePx, true)
         }
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)

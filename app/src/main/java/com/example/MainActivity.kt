@@ -125,19 +125,20 @@ class MainActivity : ComponentActivity() {
     private var displayManager: DisplayManager? = null
 
     private val displayListener = object : DisplayManager.DisplayListener {
-        override fun onDisplayAdded(displayId: Int) = enableHighestRefreshRate()
+        override fun onDisplayAdded(displayId: Int) = enableTargetRefreshRate()
         override fun onDisplayRemoved(displayId: Int) = Unit
-        override fun onDisplayChanged(displayId: Int) = enableHighestRefreshRate()
+        override fun onDisplayChanged(displayId: Int) = enableTargetRefreshRate()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableShowWhenLocked()
-        enableHighestRefreshRate()
+        enableTargetRefreshRate()
         enableEdgeToEdge()
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        displayManager?.registerDisplayListener(displayListener, null)
+        runCatching { displayManager?.registerDisplayListener(displayListener, null) }
         handleIntentExtras(intent)
+        window.decorView.post { enableTargetRefreshRate() }
 
         setContent {
             NetSwitchTheme {
@@ -152,13 +153,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        enableHighestRefreshRate()
+        enableTargetRefreshRate()
+        window.decorView.post { enableTargetRefreshRate() }
         EnforcementPrefs.ensureVpnRunningIfDesired(this)
         viewModel.refreshBatteryOptimizationState()
     }
 
     override fun onDestroy() {
-        displayManager?.unregisterDisplayListener(displayListener)
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         super.onDestroy()
     }
 
@@ -187,38 +189,64 @@ class MainActivity : ComponentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun enableHighestRefreshRate() {
-        val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display
-        } else {
-            windowManager.defaultDisplay
-        } ?: return
+    private fun enableTargetRefreshRate() {
+        runCatching {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                windowManager.defaultDisplay
+            } ?: return
 
-        val currentMode = activeDisplay.mode
-        val supported = activeDisplay.supportedModes
-        val bestMode = supported
-            .filter {
+            val currentMode = activeDisplay.mode
+            val supported = activeDisplay.supportedModes
+            val sameResModes = supported.filter {
                 it.physicalWidth == currentMode.physicalWidth &&
                     it.physicalHeight == currentMode.physicalHeight
             }
-            .maxByOrNull { it.refreshRate }
-            ?: supported.maxByOrNull { it.refreshRate }
-            ?: currentMode
+            val candidates = if (sameResModes.isNotEmpty()) sameResModes else supported.toList()
+            val targetHz = selectPreferredRefreshRate(
+                availableRates = candidates.map { it.refreshRate },
+                targetHz = TARGET_REFRESH_RATE_HZ,
+            )
+            val bestMode = candidates.minByOrNull { kotlin.math.abs(it.refreshRate - targetHz) } ?: currentMode
 
-        val params = window.attributes
-        if (params.preferredDisplayModeId != bestMode.modeId ||
-            params.preferredRefreshRate != bestMode.refreshRate
-        ) {
-            params.preferredDisplayModeId = bestMode.modeId
-            params.preferredRefreshRate = bestMode.refreshRate
-            window.attributes = params
+            val params = window.attributes
+            if (params.preferredDisplayModeId != bestMode.modeId ||
+                params.preferredRefreshRate != bestMode.refreshRate
+            ) {
+                params.preferredDisplayModeId = bestMode.modeId
+                params.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = params
+            }
+            VpnStatusManager.updateDisplayRefreshRate(bestMode.refreshRate)
         }
-        VpnStatusManager.updateDisplayRefreshRate(bestMode.refreshRate)
     }
 
     companion object {
         const val EXTRA_AUTO_REQUEST_VPN = "extra_auto_request_vpn"
         const val EXTRA_REQUEST_PAUSE_VPN = "extra_request_pause_vpn"
+        const val TARGET_REFRESH_RATE_HZ = 90f
+
+        /**
+         * Selects the display refresh rate closest to [targetHz] (90 Hz), preferring an exact
+         * ~90 Hz mode, then the lowest higher mode (e.g. 120 Hz if 90 Hz is absent), and finally
+         * the highest available mode below [targetHz] (e.g. 60 Hz on a 60 Hz panel).
+         */
+        fun selectPreferredRefreshRate(
+            availableRates: List<Float>,
+            targetHz: Float = TARGET_REFRESH_RATE_HZ,
+        ): Float {
+            if (availableRates.isEmpty()) return 60f
+            val nearTarget = availableRates.filter { kotlin.math.abs(it - targetHz) <= 2f }
+            if (nearTarget.isNotEmpty()) {
+                return nearTarget.minBy { kotlin.math.abs(it - targetHz) }
+            }
+            val higher = availableRates.filter { it > targetHz }
+            if (higher.isNotEmpty()) {
+                return higher.min()
+            }
+            return availableRates.max()
+        }
     }
 }
 

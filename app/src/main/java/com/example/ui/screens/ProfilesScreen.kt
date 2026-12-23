@@ -800,7 +800,7 @@ private fun ContinuousEnforcementCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Display refresh locked to peak $displayHz Hz • Fast 400 ms packet telemetry",
+                    text = "Display target 90 Hz • Active: $displayHz Hz • Fast 400 ms packet telemetry",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

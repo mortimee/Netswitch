@@ -466,22 +466,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 isLoadingFlow.value = true
             }
-            val loaded = appsRepository.loadInstalledApps()
-            installedAppsFlow.value = loaded
-            val crossApps = profileManager.loadCrossProfileApps()
-            val status = profileManager.loadProfileStatus(crossProfileCount = crossApps.size)
-            crossProfileAppsFlow.value = crossApps
-            profileStatusFlow.value = status
-            if (status.isRunningInsideIsolatedProfile) {
-                selectedProfileScopeFlow.value = FirewallProfileScope.SECURE_FOLDER
+            try {
+                val loaded = runCatching { appsRepository.loadInstalledApps() }.getOrDefault(installedAppsFlow.value)
+                installedAppsFlow.value = loaded
+                val crossApps = runCatching { profileManager.loadCrossProfileApps() }.getOrDefault(emptyList())
+                val status = runCatching { profileManager.loadProfileStatus(crossProfileCount = crossApps.size) }
+                    .getOrDefault(profileStatusFlow.value)
+                crossProfileAppsFlow.value = crossApps
+                profileStatusFlow.value = status
+                if (status.isRunningInsideIsolatedProfile) {
+                    selectedProfileScopeFlow.value = FirewallProfileScope.SECURE_FOLDER
+                }
+                if (EnforcementPrefs.isKgAgentHardBlockEnabled(getApplication())) {
+                    rulesRepository.ensureKgAgentHardBlockRules(loaded, customHardBlockedFlow.value)
+                    AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+                }
+                batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
+            } finally {
+                isLoadingFlow.value = false
+                isRefreshingFlow.value = false
             }
-            if (EnforcementPrefs.isKgAgentHardBlockEnabled(getApplication())) {
-                rulesRepository.ensureKgAgentHardBlockRules(loaded, customHardBlockedFlow.value)
-                AppNetworkVpnService.reloadRulesIfRunning(getApplication())
-            }
-            batteryUnrestrictedFlow.value = EnforcementPrefs.isIgnoringBatteryOptimizations(getApplication())
-            isLoadingFlow.value = false
-            isRefreshingFlow.value = false
         }
     }
 

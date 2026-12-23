@@ -107,19 +107,34 @@ class InstalledAppsRepository(context: Context) {
 
     suspend fun loadInstalledApps(): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val launcherPackages = pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-            .mapNotNull { it.activityInfo?.packageName }
-            .toSet()
+        val launcherPackages = runCatching {
+            pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+                .mapNotNull { it.activityInfo?.packageName }
+                .toSet()
+        }.getOrDefault(emptySet())
 
         val flags = PackageManager.MATCH_UNINSTALLED_PACKAGES or
             PackageManager.MATCH_DISABLED_COMPONENTS or
             PackageManager.GET_PERMISSIONS
 
-        val allPackages: List<PackageInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getInstalledPackages(flags)
+        val allPackages: List<PackageInfo> = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledPackages(flags)
+            }
+        }.getOrElse {
+            // Fallback without GET_PERMISSIONS to avoid TransactionTooLargeException on heavy devices
+            val lightFlags = PackageManager.MATCH_UNINSTALLED_PACKAGES
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(lightFlags.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getInstalledPackages(lightFlags)
+                }
+            }.getOrDefault(emptyList())
         }
 
         val membersByUid = LinkedHashMap<Int, MutableList<MemberPackageInfo>>()
@@ -289,13 +304,13 @@ class InstalledAppsRepository(context: Context) {
     fun getAppIconBitmap(packageName: String): ImageBitmap? {
         iconCache[packageName]?.let { return it }
         val drawable = runCatching { pm.getApplicationIcon(packageName) }.getOrNull() ?: return null
-        val bitmap = drawableToBitmap(drawable, sizePx = 96).asImageBitmap()
+        val bitmap = runCatching { drawableToBitmap(drawable, sizePx = 96).asImageBitmap() }.getOrNull() ?: return null
         iconCache[packageName] = bitmap
         return bitmap
     }
 
     fun getLaunchIntent(packageName: String): Intent? {
-        return pm.getLaunchIntentForPackage(packageName)
+        return runCatching { pm.getLaunchIntentForPackage(packageName) }.getOrNull()
     }
 
     private fun pickPrimaryMember(
@@ -307,7 +322,7 @@ class InstalledAppsRepository(context: Context) {
     }
 
     private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
-        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+        if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
             return Bitmap.createScaledBitmap(drawable.bitmap, sizePx, sizePx, true)
         }
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)

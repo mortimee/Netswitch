@@ -176,7 +176,7 @@ class NetworkMonitor(context: Context) {
     }
 
     private fun updateWifiHandle(network: Network, caps: NetworkCapabilities? = null) {
-        val resolvedCaps = caps ?: connectivityManager.getNetworkCapabilities(network)
+        val resolvedCaps = caps ?: runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
         val linkSpeed = resolveWifiSpeed(resolvedCaps)
         val label = resolveWifiLabel(resolvedCaps)
         _state.update {
@@ -191,7 +191,7 @@ class NetworkMonitor(context: Context) {
     }
 
     private fun updateCellularHandle(network: Network) {
-        val caps = connectivityManager.getNetworkCapabilities(network)
+        val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
         val downKbps = caps?.linkDownstreamBandwidthKbps ?: 0
         val label = when {
             downKbps >= 50_000 -> "5G / High-Speed"
@@ -209,9 +209,10 @@ class NetworkMonitor(context: Context) {
     }
 
     private fun refreshDefaultState() {
-        val activeNetwork = connectivityManager.activeNetwork
-        val caps = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
+        val activeNetwork = runCatching { connectivityManager.activeNetwork }.getOrNull()
+        val caps = activeNetwork?.let { runCatching { connectivityManager.getNetworkCapabilities(it) }.getOrNull() }
         val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
 
         val current = _state.value
         val transport = when {
@@ -220,22 +221,24 @@ class NetworkMonitor(context: Context) {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> ActiveTransport.CELLULAR
             isVpn && current.wifiConnected -> ActiveTransport.WIFI
             isVpn && current.mobileConnected -> ActiveTransport.CELLULAR
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> ActiveTransport.WIFI
+            isEthernet -> ActiveTransport.WIFI
             else -> ActiveTransport.OTHER
         }
 
-        // Also treat Ethernet (common in Android emulator) as Wi-Fi-class unmetered transport
+        // Treat Ethernet (common in Android emulator) as Wi-Fi-class unmetered transport,
+        // without leaving wifiConnected stuck true after Ethernet disconnects.
         val hasUnmetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true ||
-            current.wifiConnected ||
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+            current.wifiNetworkHandle != null ||
+            isEthernet
 
         _state.update {
+            val connectedWifiOrEth = (it.wifiNetworkHandle != null) || isEthernet
             it.copy(
-                wifiConnected = it.wifiConnected || (caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true),
-                wifiLabel = if (!it.wifiConnected && caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) {
-                    "Wi-Fi / Broadband"
-                } else {
-                    it.wifiLabel
+                wifiConnected = connectedWifiOrEth,
+                wifiLabel = when {
+                    it.wifiNetworkHandle == null && isEthernet -> "Wi-Fi / Broadband"
+                    !connectedWifiOrEth -> "Disconnected"
+                    else -> it.wifiLabel
                 },
                 activeDefaultTransport = transport,
                 isMetered = !hasUnmetered,

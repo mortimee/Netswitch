@@ -813,8 +813,8 @@ class AppNetworkVpnService : VpnService() {
                 description = getString(R.string.vpn_notification_channel_desc)
                 setShowBadge(false)
             }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(channel)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            runCatching { nm.createNotificationChannel(channel) }
         }
     }
 
