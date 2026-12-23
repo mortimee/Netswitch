@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,8 +15,12 @@ import com.example.data.NetSwitchDatabase
 import com.example.data.NetworkMode
 import com.example.data.NetworkMonitor
 import com.example.data.RoutingPreset
+import com.example.data.RulesBackupManager
+import com.example.data.RulesBackupPayload
+import com.example.data.RulesBackupSettings
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
+import java.io.ByteArrayOutputStream
 import com.example.profile.AndroidProfileStatus
 import com.example.profile.CrossProfileAppEntry
 import com.example.profile.FirewallProfileScope
@@ -27,6 +32,7 @@ import com.example.vpn.AppNetworkVpnService
 import com.example.vpn.EnforcementPrefs
 import com.example.vpn.VpnRuntimeState
 import com.example.vpn.VpnStatusManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -37,6 +43,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppFilterTab(val label: String) {
     ALL("All"),
@@ -893,6 +900,125 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 rulesRepository.clearTrafficEvents()
             }
+        }
+    }
+
+    fun exportRulesToUri(uri: Uri) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rules = rulesRepository.getAllRules()
+                    val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(app)
+                        .sortedBy { it.lowercase() }
+                    val payload = RulesBackupPayload(
+                        exportedAtMs = System.currentTimeMillis(),
+                        settings = RulesBackupSettings(
+                            isWhitelistMode = EnforcementPrefs.isWhitelistMode(app),
+                            blockUnlistedSystemOnMobile = EnforcementPrefs.isBlockUnlistedSystemOnMobileEnabled(app),
+                            kgAgentHardBlockEnabled = EnforcementPrefs.isKgAgentHardBlockEnabled(app),
+                            autoRestartOnBootEnabled = EnforcementPrefs.isAutoRestartOnBootEnabled(app),
+                            kgAgentDailyLimitBytes = kgQuotaManager.snapshot().dailyLimitBytes,
+                        ),
+                        customHardBlockedPackages = customHardBlocked,
+                        rules = rules,
+                    )
+                    val json = RulesBackupManager.encode(payload)
+                    val output = app.contentResolver.openOutputStream(uri, "wt")
+                        ?: app.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Could not open backup destination.")
+                    output.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                        stream.flush()
+                    }
+                    payload.rules.size to payload.customHardBlockedPackages.size
+                }
+            }
+            result.onSuccess { (ruleCount, customCount) ->
+                bannerMessageFlow.value =
+                    "Backup saved ($ruleCount rules, $customCount custom hard-blocked apps)."
+            }.onFailure { err ->
+                bannerMessageFlow.value =
+                    "Backup failed: ${err.message ?: "Unable to write file."}"
+            }
+        }
+    }
+
+    fun importRulesFromUri(uri: Uri) {
+        runProtectedAction {
+            viewModelScope.launch {
+                val app = getApplication<Application>()
+                val parsedResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val rawJson = readTextWithSizeLimit(app, uri, RulesBackupManager.MAX_BACKUP_BYTES)
+                        RulesBackupManager.decode(rawJson).getOrThrow()
+                    }
+                }
+                val payload = parsedResult.getOrElse { err ->
+                    bannerMessageFlow.value =
+                        "Restore failed: ${err.message ?: "Invalid backup file."}"
+                    return@launch
+                }
+
+                val customSet = payload.customHardBlockedPackages.toSet()
+                withContext(Dispatchers.IO) {
+                    EnforcementPrefs.setWhitelistMode(app, payload.settings.isWhitelistMode)
+                    EnforcementPrefs.setBlockUnlistedSystemOnMobileEnabled(
+                        app,
+                        payload.settings.blockUnlistedSystemOnMobile,
+                    )
+                    EnforcementPrefs.setKgAgentHardBlockEnabled(
+                        app,
+                        payload.settings.kgAgentHardBlockEnabled,
+                    )
+                    EnforcementPrefs.setAutoRestartOnBootEnabled(
+                        app,
+                        payload.settings.autoRestartOnBootEnabled,
+                    )
+                    EnforcementPrefs.setCustomHardBlockedPackages(app, customSet)
+
+                    val quotaSnap = kgQuotaManager.setDailyLimitBytes(payload.settings.kgAgentDailyLimitBytes)
+                    VpnStatusManager.updateKgAgentQuota(quotaSnap)
+
+                    rulesRepository.replaceAllRules(payload.rules)
+                    if (payload.settings.kgAgentHardBlockEnabled) {
+                        rulesRepository.ensureKgAgentHardBlockRules(
+                            installedAppsFlow.value,
+                            customSet,
+                        )
+                    }
+                }
+
+                isWhitelistModeFlow.value = payload.settings.isWhitelistMode
+                blockSystemMobileFlow.value = payload.settings.blockUnlistedSystemOnMobile
+                kgAgentHardBlockFlow.value = payload.settings.kgAgentHardBlockEnabled
+                autoRestartBootFlow.value = payload.settings.autoRestartOnBootEnabled
+                customHardBlockedFlow.value = customSet
+
+                AppNetworkVpnService.reloadRulesIfRunning(app)
+                bannerMessageFlow.value =
+                    "Restored ${payload.rules.size} rules and ${customSet.size} custom hard-blocked apps."
+            }
+        }
+    }
+
+    private fun readTextWithSizeLimit(context: Context, uri: Uri, maxBytes: Int): String {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Could not open selected backup file.")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = stream.read(buffer)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("Backup file is too large (max 5 MB).")
+                }
+                out.write(buffer, 0, read)
+            }
+            return out.toString(Charsets.UTF_8.name())
         }
     }
 

@@ -192,6 +192,12 @@ class RulesRepository(
         appRuleDao.deleteRule(packageName)
     }
 
+    suspend fun getAllRules(): List<AppRuleEntity> = appRuleDao.getAllRulesOnce()
+
+    suspend fun replaceAllRules(rules: List<AppRuleEntity>) {
+        appRuleDao.replaceAllRules(rules)
+    }
+
     suspend fun applyPreset(
         preset: RoutingPreset,
         apps: List<InstalledAppInfo>,

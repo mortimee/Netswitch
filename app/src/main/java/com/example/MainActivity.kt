@@ -78,6 +78,9 @@ import com.example.ui.screens.TrafficMonitorScreen
 import com.example.ui.theme.NetSwitchTheme
 import com.example.vpn.EnforcementPrefs
 import com.example.vpn.VpnStatusManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 const val ROUTE_APPS = "apps"
 const val ROUTE_PROFILES = "profiles"
@@ -279,6 +282,22 @@ fun NetSwitchRootScreen(
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
             viewModel.startVpnRouter()
+        }
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportRulesToUri(uri)
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importRulesFromUri(uri)
         }
     }
 
@@ -492,6 +511,17 @@ fun NetSwitchRootScreen(
                                 onOpenAlwaysOnVpnSettings = {
                                     runCatching {
                                         context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+                                    }
+                                },
+                                onExportBackup = {
+                                    viewModel.runProtectedAction {
+                                        val dateStamp = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                                        exportBackupLauncher.launch("netswitch-rules-backup-$dateStamp.json")
+                                    }
+                                },
+                                onRestoreBackup = {
+                                    viewModel.runProtectedAction {
+                                        importBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                                     }
                                 },
                                 onOpenManagePassword = viewModel::openManagePasswordDialog,

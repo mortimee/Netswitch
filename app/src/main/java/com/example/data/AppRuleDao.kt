@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -28,4 +29,14 @@ interface AppRuleDao {
 
     @Query("DELETE FROM app_rules")
     suspend fun clearAllRules()
+
+    @Transaction
+    suspend fun replaceAllRules(rules: List<AppRuleEntity>) {
+        clearAllRules()
+        if (rules.isNotEmpty()) {
+            rules.chunked(500).forEach { chunk ->
+                upsertRules(chunk)
+            }
+        }
+    }
 }
