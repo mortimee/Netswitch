@@ -29,7 +29,12 @@ class NetSwitchTileService : TileService() {
                 syncTileState(overrideRunning = false)
             }
         } else {
-            val prepareIntent = VpnService.prepare(this)
+            val prepareResult = runCatching { VpnService.prepare(this) }
+            if (prepareResult.isFailure) {
+                launchMainActivity(extraKey = MainActivity.EXTRA_AUTO_REQUEST_VPN, requestCode = 201)
+                return
+            }
+            val prepareIntent = prepareResult.getOrNull()
             if (prepareIntent == null) {
                 AppNetworkVpnService.startService(this)
                 syncTileState(overrideRunning = true)
@@ -44,17 +49,19 @@ class NetSwitchTileService : TileService() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(extraKey, true)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pendingIntent = android.app.PendingIntent.getActivity(
-                this,
-                requestCode,
-                launchIntent,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
-            )
-            startActivityAndCollapse(pendingIntent)
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(launchIntent)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val pendingIntent = android.app.PendingIntent.getActivity(
+                    this,
+                    requestCode,
+                    launchIntent,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+                )
+                startActivityAndCollapse(pendingIntent)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(launchIntent)
+            }
         }
     }
 
@@ -73,6 +80,6 @@ class NetSwitchTileService : TileService() {
                 else -> "Paused"
             }
         }
-        tile.updateTile()
+        runCatching { tile.updateTile() }
     }
 }

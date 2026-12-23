@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -24,9 +25,11 @@ import com.example.R
 import com.example.data.AppRuleEntity
 import com.example.data.DeviceNetworkState
 import com.example.data.NetSwitchDatabase
+import com.example.data.NetworkMode
 import com.example.data.NetworkMonitor
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
+import com.example.security.IpBlocklistMatcher
 import com.example.security.KgAgentBlocker
 import com.example.security.KgAgentQuotaManager
 import com.example.security.KgAgentQuotaSnapshot
@@ -58,6 +61,9 @@ class AppNetworkVpnService : VpnService() {
     private var intentionalStop = false
     private var packageReceiverRegistered = false
     private var standbyReceiverRegistered = false
+    private var screenOffDebounceJob: Job? = null
+    @Volatile
+    private var isScreenInteractive = true
     @Volatile
     private var cachedInstalledPackages: Set<String> = emptySet()
     @Volatile
@@ -69,11 +75,39 @@ class AppNetworkVpnService : VpnService() {
 
     private val standbyHealthReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
             if (intentionalStop || !EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) return
-            EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService)
+            when (action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    if (EnforcementPrefs.isScreenOffLockdownEnabled(this@AppNetworkVpnService)) {
+                        screenOffDebounceJob?.cancel()
+                        screenOffDebounceJob = serviceScope.launch {
+                            delay(SCREEN_OFF_DEBOUNCE_MS)
+                            if (!isScreenInteractive) {
+                                lastSignature = null
+                                reloadTrigger.value += 1
+                            }
+                        }
+                    }
+                    return
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    screenOffDebounceJob?.cancel()
+                    val wasOff = !isScreenInteractive
+                    isScreenInteractive = true
+                    if (wasOff && EnforcementPrefs.isScreenOffLockdownEnabled(this@AppNetworkVpnService)) {
+                        lastSignature = null
+                        reloadTrigger.value += 1
+                    }
+                }
+            }
+            val now = System.currentTimeMillis()
+            EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService, now)
+            VpnStatusManager.updateWatchdogHeartbeat(now)
             EnforcementPrefs.scheduleWatchdog(this@AppNetworkVpnService)
             if (tunInterface == null || forwarder?.isHealthy() != true) {
-                VpnStatusManager.recordSelfHeal()
+                VpnStatusManager.recordSelfHeal(now)
                 lastSignature = null
                 reloadTrigger.value += 1
             }
@@ -88,12 +122,22 @@ class AppNetworkVpnService : VpnService() {
                 action == Intent.ACTION_PACKAGE_REMOVED
             ) {
                 val pkg = intent.data?.schemeSpecificPart
+                val isReplacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
                 val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this@AppNetworkVpnService)
                 if (!pkg.isNullOrBlank() && KgAgentBlocker.isHardBlockedPackage(pkg, customHardBlocked)) {
                     serviceScope.launch {
                         if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
                             rulesRepository.ensureKgAgentHardBlockRules(emptyList(), customHardBlocked)
                         }
+                    }
+                } else if (action == Intent.ACTION_PACKAGE_ADDED &&
+                    !isReplacing &&
+                    !pkg.isNullOrBlank() &&
+                    pkg != packageName &&
+                    EnforcementPrefs.isAutoBlockNewAppsEnabled(this@AppNetworkVpnService)
+                ) {
+                    serviceScope.launch {
+                        autoBlockNewlyInstalledApp(pkg)
                     }
                 }
                 lastSignature = null
@@ -114,6 +158,9 @@ class AppNetworkVpnService : VpnService() {
         kgQuotaManager = KgAgentQuotaManager(this)
         KgAgentQuotaManager.ensureAlertChannel(this)
         VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive = pm?.isInteractive ?: true
+        VpnStatusManager.updateWatchdogHeartbeat(EnforcementPrefs.getLastWatchdogHeartbeat(this))
         refreshInstalledPackageCache()
         createNotificationChannel()
         registerPackageReceiver()
@@ -148,7 +195,9 @@ class AppNetworkVpnService : VpnService() {
         intentionalStop = false
         EnforcementPrefs.setShieldDesired(this, true)
         EnforcementPrefs.scheduleWatchdog(this)
-        EnforcementPrefs.recordWatchdogHeartbeat(this)
+        val now = System.currentTimeMillis()
+        EnforcementPrefs.recordWatchdogHeartbeat(this, now)
+        VpnStatusManager.updateWatchdogHeartbeat(now)
 
         startForegroundCompat("Starting continuous firewall guard...")
         VpnStatusManager.updateServiceRunning(running = true, error = null)
@@ -202,6 +251,8 @@ class AppNetworkVpnService : VpnService() {
         quotaMonitorJob = null
         standbyHealthJob?.cancel()
         standbyHealthJob = null
+        screenOffDebounceJob?.cancel()
+        screenOffDebounceJob = null
         serviceScope.cancel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
@@ -239,6 +290,16 @@ class AppNetworkVpnService : VpnService() {
         val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this)
         val isWhitelistMode = EnforcementPrefs.isWhitelistMode(this)
         val blockUnlistedSystemOnMobile = EnforcementPrefs.isBlockUnlistedSystemOnMobileEnabled(this)
+        val panicFreezeActive = EnforcementPrefs.isPanicFreezeActive(this)
+        val screenOffLockdownEnabled = EnforcementPrefs.isScreenOffLockdownEnabled(this)
+        val screenOffActive = screenOffLockdownEnabled && !isScreenInteractive
+        val blockedIpEntries = EnforcementPrefs.getBlockedIpEntries(this)
+        val ipMatcher = IpBlocklistMatcher(blockedIpEntries)
+        VpnStatusManager.updatePowerGuardFlags(
+            panicFreezeActive = panicFreezeActive,
+            screenOffLockdownActive = screenOffActive,
+        )
+
         val capturedTargets = VpnStatusManager.computeCapturedTargets(
             rules = rules,
             networkState = netState,
@@ -248,6 +309,10 @@ class AppNetworkVpnService : VpnService() {
             installedPackages = cachedInstalledPackages,
             systemPackages = cachedSystemPackages,
             blockUnlistedSystemOnMobile = blockUnlistedSystemOnMobile,
+            panicFreezeActive = panicFreezeActive,
+            screenOffLockdown = screenOffLockdownEnabled,
+            isScreenOff = !isScreenInteractive,
+            enforceIpBlocklist = !ipMatcher.isEmpty(),
         )
         val cellularAvailable = netState.cellularNetworkHandle != null
         VpnStatusManager.updateRuleSummary(
@@ -260,6 +325,9 @@ class AppNetworkVpnService : VpnService() {
             append(forceBlockKgAgent).append('|')
             append(isWhitelistMode).append('|')
             append(blockUnlistedSystemOnMobile).append('|')
+            append(panicFreezeActive).append('|')
+            append(screenOffActive).append('|')
+            append(blockedIpEntries.sorted().joinToString(",")).append('|')
             append(customHardBlocked.sorted().joinToString(",")).append('|')
             append(netState.wifiConnected).append('|')
             append(netState.cellularNetworkHandle?.toString() ?: "none").append('|')
@@ -353,11 +421,19 @@ class AppNetworkVpnService : VpnService() {
                 }
             },
             isOnlineProvider = { networkMonitor.state.value.isOnline },
+            ipBlocklistMatcher = ipMatcher,
         )
         forwarder = newForwarder
         newForwarder.start()
 
-        val summary = buildNotificationSummary(rules, capturedTargets.size, forceBlockKgAgent)
+        val summary = buildNotificationSummary(
+            rules = rules,
+            enforcedNow = capturedTargets.size,
+            kgAgentBlocked = forceBlockKgAgent,
+            panicFreeze = panicFreezeActive,
+            screenOffActive = screenOffActive,
+            blockedIpCount = ipMatcher.size,
+        )
         updateNotification(summary)
     }
 
@@ -429,6 +505,7 @@ class AppNetworkVpnService : VpnService() {
         if (standbyReceiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
@@ -450,10 +527,10 @@ class AppNetworkVpnService : VpnService() {
     }
 
     private fun applyUnderlyingNetworks(netState: DeviceNetworkState) {
+        forwarder?.updateCellularNetwork(netState.cellularNetworkHandle)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-            val active = listOfNotNull(netState.wifiNetworkHandle, netState.cellularNetworkHandle)
             runCatching {
-                setUnderlyingNetworks(if (active.isEmpty()) null else active.toTypedArray())
+                setUnderlyingNetworks(VpnStatusManager.orderUnderlyingNetworks(netState))
             }
         }
     }
@@ -482,14 +559,69 @@ class AppNetworkVpnService : VpnService() {
             while (!intentionalStop) {
                 delay(STANDBY_HEALTH_INTERVAL_MS)
                 if (!EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) continue
-                EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService)
+                val now = System.currentTimeMillis()
+                EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService, now)
+                VpnStatusManager.updateWatchdogHeartbeat(now)
                 EnforcementPrefs.scheduleWatchdog(this@AppNetworkVpnService)
                 if (tunInterface == null || forwarder?.isHealthy() != true) {
-                    VpnStatusManager.recordSelfHeal()
+                    VpnStatusManager.recordSelfHeal(now)
                     lastSignature = null
                     reloadTrigger.value += 1
                 }
             }
+        }
+    }
+
+    private suspend fun autoBlockNewlyInstalledApp(pkg: String) {
+        val appInfo = runCatching { packageManager.getApplicationInfo(pkg, 0) }.getOrNull() ?: return
+        val label = runCatching { packageManager.getApplicationLabel(appInfo).toString() }
+            .getOrDefault(pkg)
+            .ifBlank { pkg }
+        rulesRepository.upsertRule(
+            AppRuleEntity(
+                packageName = pkg,
+                appName = label,
+                mode = NetworkMode.BLOCKED.storageKey,
+                updatedAt = System.currentTimeMillis(),
+                uid = appInfo.uid,
+                allowLan = false,
+                allowWifi = false,
+                allowData = false,
+                bypassVpn = false,
+            ),
+        )
+        postNewAppBlockedNotification(pkg, label)
+    }
+
+    private fun postNewAppBlockedNotification(pkg: String, label: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        runCatching {
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pending = PendingIntent.getActivity(
+                this,
+                pkg.hashCode(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_tile_netswitch)
+                .setContentTitle("New app blocked: $label")
+                .setContentText("Blocked until you allow it inside NetSwitch.")
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .build()
+            nm.notify(NEW_APP_NOTIFY_BASE + (pkg.hashCode() and 0x0FFF), notification)
         }
     }
 
@@ -576,14 +708,23 @@ class AppNetworkVpnService : VpnService() {
 
     private fun startForegroundCompat(text: String) {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.isSuccess
+        if (!started) {
+            runCatching { startForeground(NOTIFICATION_ID, notification) }
+                .onFailure { err ->
+                    VpnStatusManager.updateServiceRunning(running = false, error = err.message)
+                    stopSelf()
+                }
         }
     }
 
@@ -591,19 +732,27 @@ class AppNetworkVpnService : VpnService() {
         rules: List<AppRuleEntity>,
         enforcedNow: Int,
         kgAgentBlocked: Boolean,
+        panicFreeze: Boolean = false,
+        screenOffActive: Boolean = false,
+        blockedIpCount: Int = 0,
     ): String {
+        if (panicFreeze) return "PANIC FREEZE active • All apps blocked"
+        if (screenOffActive) return "Screen-Off Lockdown active • $enforcedNow guarded"
         val customCount = rules.size
+        val ipSuffix = if (blockedIpCount > 0) " • $blockedIpCount IP rule${if (blockedIpCount == 1) "" else "s"}" else ""
         val kgSuffix = if (kgAgentBlocked) " • KG Agent blocked" else ""
         return if (customCount == 0) {
-            "Ready — continuous guard$kgSuffix"
+            "Ready — continuous guard$ipSuffix$kgSuffix"
         } else {
-            "$customCount rule${if (customCount == 1) "" else "s"} • $enforcedNow active$kgSuffix"
+            "$customCount rule${if (customCount == 1) "" else "s"} • $enforcedNow active$ipSuffix$kgSuffix"
         }
     }
 
     private fun updateNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(text))
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            nm.notify(NOTIFICATION_ID, buildNotification(text))
+        }
     }
 
     private fun buildNotification(contentText: String): Notification {
@@ -681,22 +830,31 @@ class AppNetworkVpnService : VpnService() {
     companion object {
         const val CHANNEL_ID = "netswitch_vpn_channel"
         const val NOTIFICATION_ID = 4201
+        private const val NEW_APP_NOTIFY_BASE = 5100
         const val ACTION_START = "com.example.vpn.ACTION_START"
         const val ACTION_STOP = "com.example.vpn.ACTION_STOP"
         const val ACTION_REFRESH_NOTIFICATION = "com.example.vpn.ACTION_REFRESH_NOTIFICATION"
         const val ACTION_RELOAD_RULES = "com.example.vpn.ACTION_RELOAD_RULES"
         private const val QUOTA_SAMPLE_INTERVAL_MS = 15_000L
         private const val STANDBY_HEALTH_INTERVAL_MS = 60_000L
+        private const val SCREEN_OFF_DEBOUNCE_MS = 3_000L
 
         fun startService(context: Context) {
             EnforcementPrefs.setShieldDesired(context, true)
             val intent = Intent(context, AppNetworkVpnService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            }.onFailure { err ->
+                VpnStatusManager.updateServiceRunning(
+                    running = false,
+                    error = err.message ?: "Background start restricted — open app to resume",
+                )
             }
         }
 
@@ -706,7 +864,11 @@ class AppNetworkVpnService : VpnService() {
             val intent = Intent(context, AppNetworkVpnService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching {
+                context.startService(intent)
+            }.onFailure {
+                VpnStatusManager.updateServiceRunning(running = false)
+            }
         }
 
         fun reloadRulesIfRunning(context: Context) {

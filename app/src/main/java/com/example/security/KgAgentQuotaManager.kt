@@ -350,8 +350,8 @@ class KgAgentQuotaManager(private val context: Context) {
                     description = "Alerts when KG Agent exceeds its daily background data threshold."
                     enableVibration(true)
                 }
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.createNotificationChannel(channel)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                runCatching { nm.createNotificationChannel(channel) }
             }
         }
 
@@ -419,8 +419,8 @@ class KgAgentQuotaManager(private val context: Context) {
                 builder.addAction(0, "Force Stop in Settings", settingsPending)
             }
 
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(ALERT_NOTIFICATION_ID, builder.build())
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            runCatching { nm.notify(ALERT_NOTIFICATION_ID, builder.build()) }
         }
     }
 }

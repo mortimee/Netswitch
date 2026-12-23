@@ -503,6 +503,11 @@ fun NetSwitchRootScreen(
                                 },
                                 onToggleAutoRestartOnBoot = viewModel::toggleAutoRestartOnBoot,
                                 onToggleBlockSystemOnMobile = viewModel::toggleBlockUnlistedSystemOnMobile,
+                                onTogglePanicFreeze = viewModel::togglePanicFreeze,
+                                onToggleScreenOffLockdown = viewModel::toggleScreenOffLockdown,
+                                onToggleAutoBlockNewApps = viewModel::toggleAutoBlockNewApps,
+                                onAddBlockedIp = viewModel::addBlockedIpEntry,
+                                onRemoveBlockedIp = viewModel::removeBlockedIpEntry,
                                 onOpenBatterySettings = {
                                     runCatching {
                                         context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -540,6 +545,7 @@ fun NetSwitchRootScreen(
                                 vpnState = uiState.vpnState,
                                 events = trafficEvents,
                                 onClearLogs = viewModel::clearTrafficLogs,
+                                onTogglePanicFreeze = viewModel::togglePanicFreeze,
                             )
                         }
                     }

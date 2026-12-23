@@ -25,6 +25,10 @@ object EnforcementPrefs {
     private const val KEY_AUTO_RESTART_BOOT = "auto_restart_on_boot"
     private const val KEY_WHITELIST_MODE = "is_whitelist_mode"
     private const val KEY_BLOCK_SYSTEM_MOBILE = "block_unlisted_system_on_mobile"
+    private const val KEY_SCREEN_OFF_LOCKDOWN = "screen_off_lockdown_enabled"
+    private const val KEY_AUTO_BLOCK_NEW_APPS = "auto_block_new_apps_enabled"
+    private const val KEY_PANIC_FREEZE = "panic_freeze_active"
+    private const val KEY_BLOCKED_IP_ENTRIES = "blocked_ip_cidr_entries"
     private const val KEY_LAST_WATCHDOG_CHECK_MS = "last_watchdog_check_ms"
 
     private const val WATCHDOG_INTERVAL_MS = 15 * 60 * 1000L
@@ -62,6 +66,55 @@ object EnforcementPrefs {
 
     fun setBlockUnlistedSystemOnMobileEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_BLOCK_SYSTEM_MOBILE, enabled).commit()
+    }
+
+    fun isScreenOffLockdownEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SCREEN_OFF_LOCKDOWN, false)
+
+    fun setScreenOffLockdownEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SCREEN_OFF_LOCKDOWN, enabled).commit()
+    }
+
+    fun isAutoBlockNewAppsEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_BLOCK_NEW_APPS, true)
+
+    fun setAutoBlockNewAppsEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_BLOCK_NEW_APPS, enabled).commit()
+    }
+
+    fun isPanicFreezeActive(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_PANIC_FREEZE, false)
+
+    fun setPanicFreezeActive(context: Context, active: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PANIC_FREEZE, active).commit()
+    }
+
+    fun getBlockedIpEntries(context: Context): Set<String> {
+        val raw = prefs(context).getStringSet(KEY_BLOCKED_IP_ENTRIES, emptySet()).orEmpty()
+        return raw.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet()
+    }
+
+    fun setBlockedIpEntries(context: Context, entries: Collection<String>): Set<String> {
+        val cleaned = entries.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toHashSet()
+        prefs(context).edit().putStringSet(KEY_BLOCKED_IP_ENTRIES, cleaned).commit()
+        return cleaned
+    }
+
+    fun addBlockedIpEntry(context: Context, entry: String): Set<String> {
+        val updated = HashSet(getBlockedIpEntries(context))
+        val cleaned = entry.trim().lowercase()
+        if (cleaned.isNotEmpty()) updated.add(cleaned)
+        prefs(context).edit().putStringSet(KEY_BLOCKED_IP_ENTRIES, updated).commit()
+        return updated
+    }
+
+    fun removeBlockedIpEntry(context: Context, entry: String): Set<String> {
+        val normalized = entry.trim().lowercase()
+        val updated = getBlockedIpEntries(context)
+            .filterNot { it.lowercase() == normalized }
+            .toHashSet()
+        prefs(context).edit().putStringSet(KEY_BLOCKED_IP_ENTRIES, updated).commit()
+        return updated
     }
 
     fun getCustomHardBlockedPackages(context: Context): Set<String> {
@@ -179,7 +232,8 @@ object EnforcementPrefs {
         if (!isShieldDesired(appContext)) return
         scheduleWatchdog(appContext)
         if (VpnStatusManager.state.value.isRunning) return
-        if (VpnService.prepare(appContext) != null) return
+        val needsAuth = runCatching { VpnService.prepare(appContext) != null }.getOrDefault(true)
+        if (needsAuth) return
         AppNetworkVpnService.startService(appContext)
     }
 

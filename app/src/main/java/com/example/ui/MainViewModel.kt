@@ -25,6 +25,7 @@ import com.example.profile.AndroidProfileStatus
 import com.example.profile.CrossProfileAppEntry
 import com.example.profile.FirewallProfileScope
 import com.example.profile.ProfileManager
+import com.example.security.IpBlocklistMatcher
 import com.example.security.KgAgentBlocker
 import com.example.security.KgAgentQuotaManager
 import com.example.security.SecurityManager
@@ -104,6 +105,10 @@ data class AppsUiState(
     val isIgnoringBatteryOptimizations: Boolean = false,
     val isWhitelistMode: Boolean = false,
     val blockUnlistedSystemOnMobile: Boolean = true,
+    val screenOffLockdownEnabled: Boolean = false,
+    val autoBlockNewAppsEnabled: Boolean = true,
+    val panicFreezeActive: Boolean = false,
+    val blockedIpEntries: Set<String> = emptySet(),
     val showSystemApps: Boolean = true,
     val searchQuery: String = "",
     val selectedFilter: AppFilterTab = AppFilterTab.ALL,
@@ -158,6 +163,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val sortOrderFlow = MutableStateFlow(AppSortOrder.RULE_PRIORITY)
     private val isWhitelistModeFlow = MutableStateFlow(EnforcementPrefs.isWhitelistMode(application))
     private val blockSystemMobileFlow = MutableStateFlow(EnforcementPrefs.isBlockUnlistedSystemOnMobileEnabled(application))
+    private val screenOffLockdownFlow = MutableStateFlow(EnforcementPrefs.isScreenOffLockdownEnabled(application))
+    private val autoBlockNewAppsFlow = MutableStateFlow(EnforcementPrefs.isAutoBlockNewAppsEnabled(application))
+    private val panicFreezeFlow = MutableStateFlow(EnforcementPrefs.isPanicFreezeActive(application))
+    private val blockedIpEntriesFlow = MutableStateFlow(EnforcementPrefs.getBlockedIpEntries(application))
     private val showSystemAppsFlow = MutableStateFlow(prefs.getBoolean(KEY_SHOW_SYSTEM, true))
     private val bannerMessageFlow = MutableStateFlow<String?>(null)
     private val kgAgentHardBlockFlow = MutableStateFlow(EnforcementPrefs.isKgAgentHardBlockEnabled(application))
@@ -168,22 +177,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileStatusFlow = MutableStateFlow(profileManager.loadProfileStatus())
     private val crossProfileAppsFlow = MutableStateFlow<List<CrossProfileAppEntry>>(emptyList())
 
+    private data class PowerGuardUiParams(
+        val screenOffLockdown: Boolean,
+        val autoBlockNewApps: Boolean,
+        val panicFreeze: Boolean,
+        val blockedIps: Set<String>,
+    )
+
+    private val powerGuardParamsFlow = combine(
+        screenOffLockdownFlow,
+        autoBlockNewAppsFlow,
+        panicFreezeFlow,
+        blockedIpEntriesFlow,
+    ) { screenOff, autoNew, panic, blockedIps ->
+        PowerGuardUiParams(screenOff, autoNew, panic, blockedIps)
+    }
+
     private data class ProfileUiParams(
         val selectedScope: FirewallProfileScope,
         val status: AndroidProfileStatus,
         val crossApps: List<CrossProfileAppEntry>,
         val customHardBlocked: Set<String>,
         val blockSystemMobile: Boolean,
+        val powerGuards: PowerGuardUiParams,
     )
 
     private val profileUiParamsFlow = combine(
         selectedProfileScopeFlow,
         profileStatusFlow,
         crossProfileAppsFlow,
-        customHardBlockedFlow,
-        blockSystemMobileFlow,
-    ) { scope, status, apps, customBlocked, blockSysMobile ->
-        ProfileUiParams(scope, status, apps, customBlocked, blockSysMobile)
+        combine(customHardBlockedFlow, blockSystemMobileFlow) { c, b -> c to b },
+        powerGuardParamsFlow,
+    ) { scope, status, apps, (customBlocked, blockSysMobile), powerGuards ->
+        ProfileUiParams(scope, status, apps, customBlocked, blockSysMobile, powerGuards)
     }
 
     private data class EnforcementUiParams(
@@ -348,6 +374,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isIgnoringBatteryOptimizations = params.enforcement.batteryUnrestricted,
             isWhitelistMode = params.isWhitelist,
             blockUnlistedSystemOnMobile = params.enforcement.profile.blockSystemMobile,
+            screenOffLockdownEnabled = params.enforcement.profile.powerGuards.screenOffLockdown,
+            autoBlockNewAppsEnabled = params.enforcement.profile.powerGuards.autoBlockNewApps,
+            panicFreezeActive = params.enforcement.profile.powerGuards.panicFreeze,
+            blockedIpEntries = params.enforcement.profile.powerGuards.blockedIps,
             showSystemApps = params.showSystem,
             searchQuery = params.query,
             selectedFilter = params.filter,
@@ -377,6 +407,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         networkMonitor.start()
         VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
+        VpnStatusManager.updateWatchdogHeartbeat(EnforcementPrefs.getLastWatchdogHeartbeat(application))
+        VpnStatusManager.updatePowerGuardFlags(
+            panicFreezeActive = panicFreezeFlow.value,
+            screenOffLockdownActive = false,
+        )
         viewModelScope.launch {
             rulesRepository.purgeSuppressedBlockedEvents()
         }
@@ -664,6 +699,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleScreenOffLockdown(enabled: Boolean) {
+        runProtectedAction {
+            EnforcementPrefs.setScreenOffLockdownEnabled(getApplication(), enabled)
+            screenOffLockdownFlow.value = enabled
+            AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            bannerMessageFlow.value = if (enabled) {
+                "Screen-Off Lockdown enabled — unlisted apps freeze 3s after screen turns off."
+            } else {
+                "Screen-Off Lockdown disabled."
+            }
+        }
+    }
+
+    fun toggleAutoBlockNewApps(enabled: Boolean) {
+        runProtectedAction {
+            EnforcementPrefs.setAutoBlockNewAppsEnabled(getApplication(), enabled)
+            autoBlockNewAppsFlow.value = enabled
+            bannerMessageFlow.value = if (enabled) {
+                "Newly installed apps will be blocked automatically until you approve them."
+            } else {
+                "Auto-block for newly installed apps disabled."
+            }
+        }
+    }
+
+    fun togglePanicFreeze() {
+        val next = !panicFreezeFlow.value
+        val apply: () -> Unit = {
+            val app = getApplication<Application>()
+            EnforcementPrefs.setPanicFreezeActive(app, next)
+            panicFreezeFlow.value = next
+            VpnStatusManager.updatePowerGuardFlags(
+                panicFreezeActive = next,
+                screenOffLockdownActive = VpnStatusManager.state.value.screenOffLockdownActive,
+            )
+            AppNetworkVpnService.reloadRulesIfRunning(app)
+            bannerMessageFlow.value = if (next) {
+                "PANIC FREEZE active — all apps blocked until you unfreeze."
+            } else {
+                "Panic Freeze lifted — your saved rules are active again."
+            }
+        }
+        // Activating an emergency freeze is always instant; lifting it respects password lock
+        if (next) apply() else runProtectedAction(apply)
+    }
+
+    fun addBlockedIpEntry(raw: String): String? {
+        val normalized = IpBlocklistMatcher.normalizeEntry(raw)
+            ?: return "Enter a valid IPv4/IPv6 address or CIDR (e.g. 104.16.0.0/12)."
+        runProtectedAction {
+            val updated = EnforcementPrefs.addBlockedIpEntry(getApplication(), normalized)
+            blockedIpEntriesFlow.value = updated
+            AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            bannerMessageFlow.value = "Blocked $normalized across all non-bypassed apps."
+        }
+        return null
+    }
+
+    fun removeBlockedIpEntry(entry: String) {
+        runProtectedAction {
+            val updated = EnforcementPrefs.removeBlockedIpEntry(getApplication(), entry)
+            blockedIpEntriesFlow.value = updated
+            AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            bannerMessageFlow.value = "Removed $entry from IP blocklist."
+        }
+    }
+
     fun onToggleShowSystemApps() {
         val next = !showSystemAppsFlow.value
         showSystemAppsFlow.value = next
@@ -911,6 +1013,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val rules = rulesRepository.getAllRules()
                     val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(app)
                         .sortedBy { it.lowercase() }
+                    val blockedIps = EnforcementPrefs.getBlockedIpEntries(app)
+                        .sorted()
                     val payload = RulesBackupPayload(
                         exportedAtMs = System.currentTimeMillis(),
                         settings = RulesBackupSettings(
@@ -919,8 +1023,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             kgAgentHardBlockEnabled = EnforcementPrefs.isKgAgentHardBlockEnabled(app),
                             autoRestartOnBootEnabled = EnforcementPrefs.isAutoRestartOnBootEnabled(app),
                             kgAgentDailyLimitBytes = kgQuotaManager.snapshot().dailyLimitBytes,
+                            screenOffLockdownEnabled = EnforcementPrefs.isScreenOffLockdownEnabled(app),
+                            autoBlockNewAppsEnabled = EnforcementPrefs.isAutoBlockNewAppsEnabled(app),
                         ),
                         customHardBlockedPackages = customHardBlocked,
+                        blockedIpEntries = blockedIps,
                         rules = rules,
                     )
                     val json = RulesBackupManager.encode(payload)
@@ -961,6 +1068,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val customSet = payload.customHardBlockedPackages.toSet()
+                val normalizedIpSet = IpBlocklistMatcher.normalizeEntries(payload.blockedIpEntries).toSet()
                 withContext(Dispatchers.IO) {
                     EnforcementPrefs.setWhitelistMode(app, payload.settings.isWhitelistMode)
                     EnforcementPrefs.setBlockUnlistedSystemOnMobileEnabled(
@@ -975,7 +1083,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         app,
                         payload.settings.autoRestartOnBootEnabled,
                     )
+                    EnforcementPrefs.setScreenOffLockdownEnabled(
+                        app,
+                        payload.settings.screenOffLockdownEnabled,
+                    )
+                    EnforcementPrefs.setAutoBlockNewAppsEnabled(
+                        app,
+                        payload.settings.autoBlockNewAppsEnabled,
+                    )
                     EnforcementPrefs.setCustomHardBlockedPackages(app, customSet)
+                    EnforcementPrefs.setBlockedIpEntries(app, normalizedIpSet)
 
                     val quotaSnap = kgQuotaManager.setDailyLimitBytes(payload.settings.kgAgentDailyLimitBytes)
                     VpnStatusManager.updateKgAgentQuota(quotaSnap)
@@ -993,11 +1110,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 blockSystemMobileFlow.value = payload.settings.blockUnlistedSystemOnMobile
                 kgAgentHardBlockFlow.value = payload.settings.kgAgentHardBlockEnabled
                 autoRestartBootFlow.value = payload.settings.autoRestartOnBootEnabled
+                screenOffLockdownFlow.value = payload.settings.screenOffLockdownEnabled
+                autoBlockNewAppsFlow.value = payload.settings.autoBlockNewAppsEnabled
                 customHardBlockedFlow.value = customSet
+                blockedIpEntriesFlow.value = normalizedIpSet
 
                 AppNetworkVpnService.reloadRulesIfRunning(app)
                 bannerMessageFlow.value =
-                    "Restored ${payload.rules.size} rules and ${customSet.size} custom hard-blocked apps."
+                    "Restored ${payload.rules.size} rules, ${customSet.size} hard-blocked apps & ${normalizedIpSet.size} IP rules."
             }
         }
     }

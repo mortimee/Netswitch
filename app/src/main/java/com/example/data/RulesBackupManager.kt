@@ -10,6 +10,8 @@ data class RulesBackupSettings(
     val kgAgentHardBlockEnabled: Boolean = true,
     val autoRestartOnBootEnabled: Boolean = true,
     val kgAgentDailyLimitBytes: Long = 0L,
+    val screenOffLockdownEnabled: Boolean = false,
+    val autoBlockNewAppsEnabled: Boolean = true,
 )
 
 data class RulesBackupPayload(
@@ -17,6 +19,7 @@ data class RulesBackupPayload(
     val exportedAtMs: Long = System.currentTimeMillis(),
     val settings: RulesBackupSettings = RulesBackupSettings(),
     val customHardBlockedPackages: List<String> = emptyList(),
+    val blockedIpEntries: List<String> = emptyList(),
     val rules: List<AppRuleEntity> = emptyList(),
 )
 
@@ -41,7 +44,9 @@ object RulesBackupManager {
         sb.append("    \"blockUnlistedSystemOnMobile\": ").append(payload.settings.blockUnlistedSystemOnMobile).append(",\n")
         sb.append("    \"kgAgentHardBlockEnabled\": ").append(payload.settings.kgAgentHardBlockEnabled).append(",\n")
         sb.append("    \"autoRestartOnBootEnabled\": ").append(payload.settings.autoRestartOnBootEnabled).append(",\n")
-        sb.append("    \"kgAgentDailyLimitBytes\": ").append(payload.settings.kgAgentDailyLimitBytes).append("\n")
+        sb.append("    \"kgAgentDailyLimitBytes\": ").append(payload.settings.kgAgentDailyLimitBytes).append(",\n")
+        sb.append("    \"screenOffLockdownEnabled\": ").append(payload.settings.screenOffLockdownEnabled).append(",\n")
+        sb.append("    \"autoBlockNewAppsEnabled\": ").append(payload.settings.autoBlockNewAppsEnabled).append("\n")
         sb.append("  },\n")
 
         val uniqueCustom = payload.customHardBlockedPackages
@@ -56,6 +61,24 @@ object RulesBackupManager {
             uniqueCustom.forEachIndexed { idx, pkg ->
                 sb.append("    \"").append(escapeJson(pkg)).append("\"")
                 if (idx < uniqueCustom.lastIndex) sb.append(",")
+                sb.append("\n")
+            }
+            sb.append("  ")
+        }
+        sb.append("],\n")
+
+        val uniqueIps = payload.blockedIpEntries
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+
+        sb.append("  \"blockedIpEntries\": [")
+        if (uniqueIps.isNotEmpty()) {
+            sb.append("\n")
+            uniqueIps.forEachIndexed { idx, entry ->
+                sb.append("    \"").append(escapeJson(entry)).append("\"")
+                if (idx < uniqueIps.lastIndex) sb.append(",")
                 sb.append("\n")
             }
             sb.append("  ")
@@ -121,12 +144,19 @@ object RulesBackupManager {
             autoRestartOnBootEnabled = settingsObj["autoRestartOnBootEnabled"] as? Boolean ?: true,
             kgAgentDailyLimitBytes = ((settingsObj["kgAgentDailyLimitBytes"] as? Number)?.toLong() ?: 0L)
                 .coerceAtLeast(0L),
+            screenOffLockdownEnabled = settingsObj["screenOffLockdownEnabled"] as? Boolean ?: false,
+            autoBlockNewAppsEnabled = settingsObj["autoBlockNewAppsEnabled"] as? Boolean ?: true,
         )
 
         val customRaw = root["customHardBlockedPackages"] as? List<*> ?: emptyList<Any?>()
         val customPackages = customRaw
             .mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }
             .distinctBy { it.lowercase() }
+
+        val ipRaw = root["blockedIpEntries"] as? List<*> ?: emptyList<Any?>()
+        val blockedIps = ipRaw
+            .mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf(String::isNotEmpty) }
+            .distinct()
 
         val rulesRaw = root["rules"] as? List<*> ?: emptyList<Any?>()
         val seenPkgs = HashSet<String>()
@@ -172,6 +202,7 @@ object RulesBackupManager {
             exportedAtMs = exportedAtMs,
             settings = settings,
             customHardBlockedPackages = customPackages,
+            blockedIpEntries = blockedIps,
             rules = rules,
         )
     }

@@ -514,6 +514,147 @@ class NetSwitchRoutingTest {
         assertTrue(onWifi.isEmpty())
     }
 
+    @Test
+    fun panicFreeze_blocksAllInstalledAndRuledAppsEvenWithBypass() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.bypass",
+                appName = "Bypass App",
+                mode = NetworkMode.AUTO.storageKey,
+                bypassVpn = true,
+            ),
+        )
+        val installed = setOf("com.example.bypass", "com.example.chat")
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            installedPackages = installed,
+            panicFreezeActive = true,
+        )
+        assertEquals(2, captured.size)
+        assertTrue(captured.all { it.disposition == CaptureDisposition.BLOCK_OFFLINE && !it.allowLan })
+    }
+
+    @Test
+    fun screenOffLockdown_blocksUnlistedAppsOnlyWhenScreenIsOff() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.allowed",
+                appName = "Allowed",
+                mode = NetworkMode.AUTO.storageKey,
+            ),
+        )
+        val installed = setOf("com.example.allowed", "com.example.bg")
+
+        val screenOff = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            installedPackages = installed,
+            screenOffLockdown = true,
+            isScreenOff = true,
+        )
+        assertEquals(1, screenOff.size)
+        assertEquals("com.example.bg", screenOff.first().packageName)
+        assertEquals(CaptureDisposition.BLOCK_OFFLINE, screenOff.first().disposition)
+
+        val screenOn = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            installedPackages = installed,
+            screenOffLockdown = true,
+            isScreenOff = false,
+        )
+        assertTrue(screenOn.isEmpty())
+    }
+
+    @Test
+    fun enforceIpBlocklist_capturesUnlistedAppsAsForwardDefaultAndSkipsBypassed() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.bypass",
+                appName = "Bypass",
+                mode = NetworkMode.AUTO.storageKey,
+                bypassVpn = true,
+            ),
+        )
+        val installed = setOf("com.example.bypass", "com.example.browser")
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            installedPackages = installed,
+            enforceIpBlocklist = true,
+        )
+        assertEquals(1, captured.size)
+        assertEquals("com.example.browser", captured.first().packageName)
+        assertEquals(CaptureDisposition.FORWARD_DEFAULT, captured.first().disposition)
+    }
+
+    @Test
+    fun orderUnderlyingNetworkHandles_putsActiveTransportFirstWithoutDuplicates() {
+        val wifiFirst = VpnStatusManager.orderUnderlyingNetworkHandles(
+            activeTransport = com.example.data.ActiveTransport.WIFI,
+            wifiHandle = "wifi",
+            cellularHandle = "cell",
+        )
+        assertEquals(listOf("wifi", "cell"), wifiFirst)
+
+        val cellFirst = VpnStatusManager.orderUnderlyingNetworkHandles(
+            activeTransport = com.example.data.ActiveTransport.CELLULAR,
+            wifiHandle = "wifi",
+            cellularHandle = "cell",
+        )
+        assertEquals(listOf("cell", "wifi"), cellFirst)
+
+        val dedup = VpnStatusManager.orderUnderlyingNetworkHandles(
+            activeTransport = com.example.data.ActiveTransport.CELLULAR,
+            wifiHandle = "same",
+            cellularHandle = "same",
+        )
+        assertEquals(listOf("same"), dedup)
+
+        val empty = VpnStatusManager.orderUnderlyingNetworkHandles(
+            activeTransport = com.example.data.ActiveTransport.NONE,
+            wifiHandle = null,
+            cellularHandle = null,
+        )
+        assertTrue(empty.isEmpty())
+    }
+
+    @Test
+    fun isTransientReadError_retriesTransientOnlyAndFailsFastOnClosedFd() {
+        assertTrue(
+            com.example.vpn.TunPacketForwarder.isTransientReadError(
+                java.io.InterruptedIOException("timeout"),
+            ),
+        )
+        assertTrue(
+            com.example.vpn.TunPacketForwarder.isTransientReadError(
+                java.io.IOException("read failed: EAGAIN (Try again)"),
+            ),
+        )
+        assertTrue(
+            com.example.vpn.TunPacketForwarder.isTransientReadError(
+                java.io.IOException("ENOBUFS"),
+            ),
+        )
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.isTransientReadError(
+                java.io.IOException("read failed: EBADF (Bad file descriptor)"),
+            ),
+        )
+        assertEquals(
+            false,
+            com.example.vpn.TunPacketForwarder.isTransientReadError(
+                java.io.IOException("ENODEV"),
+            ),
+        )
+    }
+
     private fun verifyOnesComplement(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i = offset

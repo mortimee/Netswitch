@@ -21,7 +21,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.PauseCircleFilled
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -30,6 +35,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -49,9 +60,17 @@ fun TrafficMonitorScreen(
     vpnState: VpnRuntimeState,
     events: List<TrafficEventEntity>,
     onClearLogs: () -> Unit,
+    onTogglePanicFreeze: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalNetSwitchColors.current
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(vpnState.isRunning) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(15_000L)
+        }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -127,6 +146,14 @@ fun TrafficMonitorScreen(
                             modifier = Modifier.weight(1f),
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    StandbyHealthStrip(
+                        vpnState = vpnState,
+                        nowMs = nowMs,
+                        onTogglePanicFreeze = onTogglePanicFreeze,
+                    )
                 }
             }
 
@@ -210,7 +237,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
         "ROUTED_MOBILE" -> semantic.mobileAccent
         "ROUTED_LAN", "ROUTED_INTERNET" -> semantic.allowGreen
         "BLOCKED_LAN" -> semantic.bypassOrange
-        "BLOCKED_KG_AGENT", "KG_LIMIT_AUTO_STOP" -> semantic.blockRed
+        "BLOCKED_KG_AGENT", "KG_LIMIT_AUTO_STOP", "BLOCKED_IP_RULE" -> semantic.blockRed
         else -> semantic.blockedAccent
     }
     val badgeText = when (event.action) {
@@ -220,6 +247,7 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
         "BLOCKED_LAN" -> "LAN BLOCKED"
         "BLOCKED_KG_AGENT" -> "KG AGENT BLOCKED"
         "KG_LIMIT_AUTO_STOP" -> "AUTO-STOP TRIGGERED"
+        "BLOCKED_IP_RULE" -> "IP BLOCKED"
         "BLOCKED_MOBILE_LEAK" -> "MOBILE BLOCKED"
         "BLOCKED_WIFI_LEAK" -> "WI-FI BLOCKED"
         else -> "OFFLINE BLOCKED"
@@ -293,5 +321,148 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun StandbyHealthStrip(
+    vpnState: VpnRuntimeState,
+    nowMs: Long,
+    onTogglePanicFreeze: () -> Unit,
+) {
+    val semantic = LocalNetSwitchColors.current
+    val uptimeLabel = if (vpnState.isRunning && vpnState.tunnelStartedAtMs > 0L) {
+        formatDurationCompact((nowMs - vpnState.tunnelStartedAtMs).coerceAtLeast(0L))
+    } else {
+        "Off"
+    }
+    val heartbeatLabel = if (vpnState.lastWatchdogHeartbeatMs > 0L) {
+        formatTimeShort(vpnState.lastWatchdogHeartbeatMs)
+    } else {
+        "Pending"
+    }
+    val accent = when {
+        vpnState.panicFreezeActive -> semantic.blockRed
+        vpnState.screenOffLockdownActive -> semantic.bypassOrange
+        vpnState.isRunning -> semantic.allowGreen
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("standby_health_card"),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        imageVector = Icons.Default.Shield,
+                        contentDescription = "Standby health status",
+                        tint = accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = when {
+                            vpnState.panicFreezeActive -> "PANIC FREEZE ACTIVE"
+                            vpnState.screenOffLockdownActive -> "Screen-Off Lockdown"
+                            else -> "Standby Health"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = accent,
+                    )
+                }
+                Button(
+                    onClick = onTogglePanicFreeze,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (vpnState.panicFreezeActive) {
+                            semantic.allowGreen
+                        } else {
+                            semantic.blockRed.copy(alpha = 0.16f)
+                        },
+                        contentColor = if (vpnState.panicFreezeActive) Color.White else semantic.blockRed,
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("monitor_panic_freeze_button"),
+                ) {
+                    Icon(
+                        imageVector = if (vpnState.panicFreezeActive) {
+                            Icons.Default.PlayArrow
+                        } else {
+                            Icons.Default.PauseCircleFilled
+                        },
+                        contentDescription = if (vpnState.panicFreezeActive) "Unfreeze all apps" else "Panic freeze all apps",
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (vpnState.panicFreezeActive) "Unfreeze" else "Freeze All",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HealthMetricPill("Uptime", uptimeLabel, Modifier.weight(1f))
+                HealthMetricPill("Self-Heals", vpnState.selfHealCount.toString(), Modifier.weight(1f))
+                HealthMetricPill("Watchdog", heartbeatLabel, Modifier.weight(1f))
+                HealthMetricPill("IP Hits", vpnState.ipBlocklistHits.toString(), Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthMetricPill(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private fun formatDurationCompact(durationMs: Long): String {
+    val totalMinutes = durationMs / 60_000L
+    val hours = totalMinutes / 60L
+    val minutes = totalMinutes % 60L
+    return when {
+        hours > 0L -> "${hours}h ${minutes}m"
+        totalMinutes > 0L -> "${totalMinutes}m"
+        else -> "<1m"
     }
 }

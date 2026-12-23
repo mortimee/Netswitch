@@ -72,6 +72,7 @@ import com.example.security.KgAgentQuotaManager
 import com.example.ui.AppsUiState
 import com.example.ui.SecurityUiState
 import com.example.ui.components.AddHardBlockAppDialog
+import com.example.ui.components.PowerGuardsCard
 import com.example.ui.components.formatTimeShort
 import com.example.ui.theme.LocalNetSwitchColors
 
@@ -92,6 +93,11 @@ fun ProfilesScreen(
     onViewSecureFolderTab: () -> Unit = {},
     onToggleAutoRestartOnBoot: (Boolean) -> Unit,
     onToggleBlockSystemOnMobile: (Boolean) -> Unit = {},
+    onTogglePanicFreeze: () -> Unit = {},
+    onToggleScreenOffLockdown: (Boolean) -> Unit = {},
+    onToggleAutoBlockNewApps: (Boolean) -> Unit = {},
+    onAddBlockedIp: (String) -> String? = { null },
+    onRemoveBlockedIp: (String) -> Unit = {},
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
     onExportBackup: () -> Unit = {},
@@ -242,6 +248,17 @@ fun ProfilesScreen(
                     uiState = uiState,
                     onOpenSecureFolder = onOpenSecureFolder,
                     onViewSecureFolderTab = onViewSecureFolderTab,
+                )
+            }
+
+            item(key = "power_guards") {
+                PowerGuardsCard(
+                    uiState = uiState,
+                    onTogglePanicFreeze = onTogglePanicFreeze,
+                    onToggleScreenOffLockdown = onToggleScreenOffLockdown,
+                    onToggleAutoBlockNewApps = onToggleAutoBlockNewApps,
+                    onAddBlockedIp = onAddBlockedIp,
+                    onRemoveBlockedIp = onRemoveBlockedIp,
                 )
             }
 
@@ -840,7 +857,7 @@ private fun BackupRestoreCard(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Includes all per-app rules, hard-blocked apps, whitelist mode, system mobile-data guard, boot auto-resume, and daily KG limit. Passwords are excluded.",
+                text = "Includes all per-app rules, hard-blocked apps, IP/CIDR rules, whitelist mode, system mobile-data guard, screen-off lockdown, auto-block new apps, boot auto-resume, and daily KG limit. Passwords are excluded.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

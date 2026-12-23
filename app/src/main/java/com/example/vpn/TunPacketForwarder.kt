@@ -8,13 +8,19 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.ErrnoException
+import android.system.OsConstants
 import com.example.data.NetworkMode
 import com.example.data.TrafficEventEntity
+import com.example.security.IpBlocklistMatcher
 import com.example.security.KgAgentBlocker
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InterruptedIOException
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
+import java.nio.channels.CancelledKeyException
+import java.nio.channels.ClosedSelectorException
 import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
@@ -31,6 +37,7 @@ class TunPacketForwarder(
     private val onReaderDied: (() -> Unit)? = null,
     private val onKgAgentPacketBlocked: ((packageName: String, bytes: Long) -> Unit)? = null,
     private val isOnlineProvider: () -> Boolean = { true },
+    private val ipBlocklistMatcher: IpBlocklistMatcher = IpBlocklistMatcher(emptyList()),
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -54,7 +61,8 @@ class TunPacketForwarder(
         val srcIp: ByteArray,
         val dstIpBytes: ByteArray,
         val target: CapturedAppTarget,
-        var lastActiveMs: Long = System.currentTimeMillis(),
+        val boundNetwork: Network?,
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
     )
 
     private data class TcpSession(
@@ -63,13 +71,16 @@ class TunPacketForwarder(
         val srcIp: ByteArray,
         val dstIpBytes: ByteArray,
         val target: CapturedAppTarget,
+        val boundNetwork: Network?,
         var mySeq: Long,
         var clientAck: Long,
-        var connected: Boolean = false,
-        var closed: Boolean = false,
-        var lastActiveMs: Long = System.currentTimeMillis(),
+        @Volatile var connected: Boolean = false,
+        @Volatile var closed: Boolean = false,
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
     )
 
+    @Volatile
+    private var activeCellularNetwork: Network? = cellularNetwork
     private val udpSessions = ConcurrentHashMap<SessionKey, UdpSession>()
     private val tcpSessions = ConcurrentHashMap<SessionKey, TcpSession>()
     private val selector: Selector = Selector.open()
@@ -97,6 +108,47 @@ class TunPacketForwarder(
     fun isHealthy(): Boolean =
         running.get() && readerThread?.isAlive == true && selectorThread?.isAlive == true
 
+    /**
+     * Flushes stale UDP/TCP sessions bound to an expired cellular network handle (e.g. after a
+     * ~24h carrier IP lease renewal) and sends clean TCP RSTs so apps reconnect immediately on
+     * the fresh mobile IP without modifying any firewall routing rules.
+     */
+    fun updateCellularNetwork(newCellular: Network?) {
+        val previous = activeCellularNetwork
+        activeCellularNetwork = newCellular
+        if (previous == null || previous == newCellular) return
+        val out = tunOut
+
+        udpSessions.entries.removeIf { (_, session) ->
+            val stale = session.boundNetwork == previous
+            if (stale) runCatching { session.channel.close() }
+            stale
+        }
+        tcpSessions.entries.removeIf { (_, session) ->
+            val stale = session.boundNetwork == previous
+            if (stale) {
+                session.closed = true
+                if (out != null) {
+                    runCatching {
+                        val rst = IpPacketParser.buildTcpPacket(
+                            srcIp = session.dstIpBytes,
+                            dstIp = session.srcIp,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seqNum = session.mySeq,
+                            ackNum = session.clientAck,
+                            flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK,
+                        )
+                        writeToTun(out, rst)
+                    }
+                }
+                runCatching { session.channel.close() }
+            }
+            stale
+        }
+        runCatching { selector.wakeup() }
+    }
+
     fun stop() {
         running.set(false)
         runCatching { selector.wakeup() }
@@ -111,11 +163,20 @@ class TunPacketForwarder(
 
     private fun runTunReaderLoop(tunIn: FileInputStream, tunOut: FileOutputStream) {
         val packetBuffer = ByteArray(32767)
+        var consecutiveTransientErrors = 0
         try {
             while (running.get()) {
                 val readLen = try {
-                    tunIn.read(packetBuffer)
-                } catch (_: Exception) {
+                    val n = tunIn.read(packetBuffer)
+                    consecutiveTransientErrors = 0
+                    n
+                } catch (e: Exception) {
+                    if (!running.get()) break
+                    if (isTransientReadError(e) && consecutiveTransientErrors < MAX_TRANSIENT_READ_RETRIES) {
+                        consecutiveTransientErrors++
+                        runCatching { Thread.sleep((TRANSIENT_RETRY_BASE_MS * consecutiveTransientErrors).coerceAtMost(250L)) }
+                        continue
+                    }
                     break
                 }
                 if (readLen < 0) break
@@ -133,6 +194,19 @@ class TunPacketForwarder(
                         tunOut = tunOut,
                         actionOverride = "BLOCKED_KG_AGENT",
                         isKgAgent = true,
+                    )
+                    continue
+                }
+
+                if (!ipBlocklistMatcher.isEmpty() && ipBlocklistMatcher.isBlocked(parsed.dstIpBytes)) {
+                    handleBlockedPacket(
+                        rawBuffer = packetBuffer,
+                        rawLength = readLen,
+                        packet = parsed,
+                        target = target,
+                        tunOut = tunOut,
+                        actionOverride = "BLOCKED_IP_RULE",
+                        isIpBlocklist = true,
                     )
                     continue
                 }
@@ -192,7 +266,7 @@ class TunPacketForwarder(
                             actionOverride = "BLOCKED_LAN",
                         )
                     } else {
-                        val cellNet = cellularNetwork
+                        val cellNet = activeCellularNetwork
                         if (cellNet == null) {
                             handleBlockedPacket(
                                 rawBuffer = packetBuffer,
@@ -205,6 +279,17 @@ class TunPacketForwarder(
                             forwardOverNetwork(packetBuffer, parsed, target, cellNet, tunOut, "ROUTED_MOBILE")
                         }
                     }
+                }
+                CaptureDisposition.FORWARD_DEFAULT -> {
+                    forwardOverNetwork(
+                        rawBuffer = packetBuffer,
+                        packet = parsed,
+                        target = target,
+                        network = null,
+                        tunOut = tunOut,
+                        eventAction = if (isLan) "ROUTED_LAN" else "ROUTED_INTERNET",
+                        logEvent = false,
+                    )
                 }
                 }
             }
@@ -223,6 +308,7 @@ class TunPacketForwarder(
         tunOut: FileOutputStream,
         actionOverride: String? = null,
         isKgAgent: Boolean = false,
+        isIpBlocklist: Boolean = false,
     ) {
         val isOnline = isOnlineProvider()
         val rejectReply = IpPacketParser.buildRejectReply(rawBuffer, rawLength, packet)
@@ -233,7 +319,7 @@ class TunPacketForwarder(
         if (!isOnline) {
             return
         }
-        VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent)
+        VpnStatusManager.incrementBlockedPacket(isKgAgent = isKgAgent, isIpBlocklist = isIpBlocklist)
         if (isKgAgent) {
             onKgAgentPacketBlocked?.invoke(target.packageName, packet.totalLength.toLong())
         }
@@ -275,6 +361,7 @@ class TunPacketForwarder(
         network: Network?,
         tunOut: FileOutputStream,
         eventAction: String,
+        logEvent: Boolean = true,
     ) {
         val key = SessionKey(packet.version, packet.protocol, packet.srcPort, packet.dstIpString, packet.dstPort)
         if (packet.protocol == IpPacketParser.PROTO_UDP) {
@@ -290,17 +377,19 @@ class TunPacketForwarder(
                     if (eventAction == "ROUTED_MOBILE") {
                         VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
                     }
-                    emitThrottledEvent(
-                        target = target,
-                        action = eventAction,
-                        protocol = formatProtocolLabel(packet),
-                        destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
-                        bytes = payload.size.toLong(),
-                    )
+                    if (logEvent) {
+                        emitThrottledEvent(
+                            target = target,
+                            action = eventAction,
+                            protocol = formatProtocolLabel(packet),
+                            destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
+                            bytes = payload.size.toLong(),
+                        )
+                    }
                 }
             }
         } else if (packet.protocol == IpPacketParser.PROTO_TCP) {
-            handleTcpClientPacket(rawBuffer, packet, key, target, network, tunOut)
+            handleTcpClientPacket(rawBuffer, packet, key, target, network, tunOut, logEvent)
         }
     }
 
@@ -322,6 +411,7 @@ class TunPacketForwarder(
                 srcIp = packet.srcIpBytes,
                 dstIpBytes = packet.dstIpBytes,
                 target = target,
+                boundNetwork = network,
             )
             udpSessions[key] = session
             selector.wakeup()
@@ -339,6 +429,7 @@ class TunPacketForwarder(
         target: CapturedAppTarget,
         network: Network?,
         tunOut: FileOutputStream,
+        logEvent: Boolean = true,
     ) {
         if ((packet.tcpFlags and IpPacketParser.TCP_RST) != 0) {
             tcpSessions.remove(key)?.let { runCatching { it.channel.close() } }
@@ -361,6 +452,7 @@ class TunPacketForwarder(
                     srcIp = packet.srcIpBytes,
                     dstIpBytes = packet.dstIpBytes,
                     target = target,
+                    boundNetwork = network,
                     mySeq = initialSeq,
                     clientAck = (packet.tcpSeq + 1L) and 0xFFFFFFFFL,
                     connected = connectedImmediately,
@@ -406,7 +498,9 @@ class TunPacketForwarder(
                 while (buf.hasRemaining()) {
                     session.channel.write(buf)
                 }
-                VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
+                if (network != null) {
+                    VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
+                }
                 val ackPkt = IpPacketParser.buildTcpPacket(
                     srcIp = session.dstIpBytes,
                     dstIp = session.srcIp,
@@ -417,13 +511,15 @@ class TunPacketForwarder(
                     flags = IpPacketParser.TCP_ACK,
                 )
                 writeToTun(tunOut, ackPkt)
-                emitThrottledEvent(
-                    target = target,
-                    action = "ROUTED_MOBILE",
-                    protocol = formatProtocolLabel(packet),
-                    destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
-                    bytes = payload.size.toLong(),
-                )
+                if (logEvent) {
+                    emitThrottledEvent(
+                        target = target,
+                        action = if (network != null) "ROUTED_MOBILE" else "ROUTED_INTERNET",
+                        protocol = formatProtocolLabel(packet),
+                        destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
+                        bytes = payload.size.toLong(),
+                    )
+                }
             }.onFailure {
                 tcpSessions.remove(key)
                 runCatching { session.channel.close() }
@@ -455,7 +551,9 @@ class TunPacketForwarder(
                                     val data = ByteArray(bytesRead)
                                     readBuf.flip()
                                     readBuf.get(data)
-                                    VpnStatusManager.addMobileRoutedBytes(bytesRead.toLong())
+                                    if (attachment.boundNetwork != null) {
+                                        VpnStatusManager.addMobileRoutedBytes(bytesRead.toLong())
+                                    }
                                     val resp = IpPacketParser.buildUdpResponse(
                                         srcIp = attachment.dstIpBytes,
                                         dstIp = attachment.srcIp,
@@ -473,7 +571,7 @@ class TunPacketForwarder(
                                 val finished = runCatching { attachment.channel.finishConnect() }.getOrDefault(false)
                                 if (finished) {
                                     attachment.connected = true
-                                    key.interestOps(SelectionKey.OP_READ)
+                                    runCatching { key.interestOps(SelectionKey.OP_READ) }
                                     sendTcpSynAck(attachment, tunOut)
                                 } else {
                                     tcpSessions.remove(attachment.key)
@@ -487,7 +585,9 @@ class TunPacketForwarder(
                                     val data = ByteArray(bytesRead)
                                     readBuf.flip()
                                     readBuf.get(data)
-                                    VpnStatusManager.addMobileRoutedBytes(bytesRead.toLong())
+                                    if (attachment.boundNetwork != null) {
+                                        VpnStatusManager.addMobileRoutedBytes(bytesRead.toLong())
+                                    }
                                     val resp = IpPacketParser.buildTcpPacket(
                                         srcIp = attachment.dstIpBytes,
                                         dstIp = attachment.srcIp,
@@ -525,6 +625,10 @@ class TunPacketForwarder(
                     lastSweepMs = now
                     sweepExpiredSessions(now)
                 }
+            } catch (_: ClosedSelectorException) {
+                break
+            } catch (_: CancelledKeyException) {
+                continue
             } catch (_: Exception) {
                 if (!running.get()) break
             }
@@ -622,6 +726,28 @@ class TunPacketForwarder(
     }
 
     companion object {
+        private const val MAX_TRANSIENT_READ_RETRIES = 8
+        private const val TRANSIENT_RETRY_BASE_MS = 35L
+
+        /**
+         * Returns true only for recoverable transient read errors (never closed/revoked FD errors
+         * like EBADF/ENODEV/EIO, which must exit and rebuild the TUN interface).
+         */
+        fun isTransientReadError(error: Throwable): Boolean {
+            if (error is InterruptedIOException) return true
+            val cause = error.cause
+            if (cause is InterruptedIOException) return true
+            val errNo = (error as? ErrnoException)?.errno ?: (cause as? ErrnoException)?.errno
+            if (errNo != null) {
+                return errNo == OsConstants.EAGAIN ||
+                    errNo == OsConstants.EINTR ||
+                    errNo == OsConstants.ENOBUFS
+            }
+            val msg = error.message.orEmpty().uppercase()
+            return msg.contains("EAGAIN") || msg.contains("EWOULDBLOCK") ||
+                msg.contains("EINTR") || msg.contains("ENOBUFS")
+        }
+
         fun shouldLogBlockedEvent(
             action: String,
             isKgAgent: Boolean,

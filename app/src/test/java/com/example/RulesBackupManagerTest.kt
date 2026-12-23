@@ -21,12 +21,15 @@ class RulesBackupManagerTest {
                 kgAgentHardBlockEnabled = true,
                 autoRestartOnBootEnabled = true,
                 kgAgentDailyLimitBytes = 512L * 1024L,
+                screenOffLockdownEnabled = true,
+                autoBlockNewAppsEnabled = false,
             ),
             customHardBlockedPackages = listOf(
                 "com.example.tracker",
                 "com.example.TRACKER",
                 "com.samsung.telemetry",
             ),
+            blockedIpEntries = listOf("104.16.0.0/12", "198.51.100.42", "198.51.100.42"),
             rules = listOf(
                 AppRuleEntity(
                     packageName = "com.example.quoted",
@@ -62,6 +65,7 @@ class RulesBackupManagerTest {
         assertEquals(original.exportedAtMs, decoded.exportedAtMs)
         assertEquals(original.settings, decoded.settings)
         assertEquals(listOf("com.example.tracker", "com.samsung.telemetry"), decoded.customHardBlockedPackages)
+        assertEquals(listOf("104.16.0.0/12", "198.51.100.42"), decoded.blockedIpEntries)
         assertEquals(2, decoded.rules.size)
 
         val byPkg = decoded.rules.associateBy { it.packageName }

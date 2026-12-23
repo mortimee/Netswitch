@@ -194,6 +194,10 @@ class RulesRepository(
 
     suspend fun getAllRules(): List<AppRuleEntity> = appRuleDao.getAllRulesOnce()
 
+    suspend fun upsertRule(rule: AppRuleEntity) {
+        appRuleDao.upsertRule(rule)
+    }
+
     suspend fun replaceAllRules(rules: List<AppRuleEntity>) {
         appRuleDao.replaceAllRules(rules)
     }

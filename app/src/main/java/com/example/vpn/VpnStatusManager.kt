@@ -1,5 +1,7 @@
 package com.example.vpn
 
+import android.net.Network
+import com.example.data.ActiveTransport
 import com.example.data.AppRuleEntity
 import com.example.data.DeviceNetworkState
 import com.example.data.NetworkMode
@@ -15,6 +17,7 @@ enum class CaptureDisposition {
     BLOCK_WRONG_NETWORK,
     BLOCK_LAN_ONLY,
     FORWARD_CELLULAR,
+    FORWARD_DEFAULT,
 }
 
 data class CapturedAppTarget(
@@ -34,9 +37,15 @@ data class VpnRuntimeState(
     val capturedAppsCount: Int = 0,
     val packetsBlocked: Long = 0L,
     val kgAgentPacketsBlocked: Long = 0L,
+    val ipBlocklistHits: Long = 0L,
     val bytesRoutedMobile: Long = 0L,
     val cellularBoundAvailable: Boolean = false,
+    val tunnelStartedAtMs: Long = 0L,
+    val selfHealCount: Int = 0,
     val lastHealTimestampMs: Long = 0L,
+    val lastWatchdogHeartbeatMs: Long = 0L,
+    val panicFreezeActive: Boolean = false,
+    val screenOffLockdownActive: Boolean = false,
     val activeDisplayHz: Float = 60f,
     val kgAgentQuota: KgAgentQuotaSnapshot = KgAgentQuotaSnapshot(),
     val lastError: String? = null,
@@ -50,9 +59,15 @@ object VpnStatusManager {
         running: Boolean,
         error: String? = null,
     ) {
+        val now = System.currentTimeMillis()
         _state.update {
             it.copy(
                 isRunning = running,
+                tunnelStartedAtMs = when {
+                    !running -> 0L
+                    it.tunnelStartedAtMs == 0L -> now
+                    else -> it.tunnelStartedAtMs
+                },
                 lastError = error,
             )
         }
@@ -65,7 +80,28 @@ object VpnStatusManager {
     }
 
     fun recordSelfHeal(timestampMs: Long = System.currentTimeMillis()) {
-        _state.update { it.copy(lastHealTimestampMs = timestampMs) }
+        _state.update {
+            it.copy(
+                selfHealCount = it.selfHealCount + 1,
+                lastHealTimestampMs = timestampMs,
+            )
+        }
+    }
+
+    fun updateWatchdogHeartbeat(timestampMs: Long) {
+        _state.update { it.copy(lastWatchdogHeartbeatMs = timestampMs) }
+    }
+
+    fun updatePowerGuardFlags(
+        panicFreezeActive: Boolean,
+        screenOffLockdownActive: Boolean,
+    ) {
+        _state.update {
+            it.copy(
+                panicFreezeActive = panicFreezeActive,
+                screenOffLockdownActive = screenOffLockdownActive,
+            )
+        }
     }
 
     fun updateKgAgentQuota(snapshot: KgAgentQuotaSnapshot) {
@@ -91,11 +127,15 @@ object VpnStatusManager {
         }
     }
 
-    fun incrementBlockedPacket(isKgAgent: Boolean = false) {
+    fun incrementBlockedPacket(
+        isKgAgent: Boolean = false,
+        isIpBlocklist: Boolean = false,
+    ) {
         _state.update {
             it.copy(
                 packetsBlocked = it.packetsBlocked + 1L,
                 kgAgentPacketsBlocked = if (isKgAgent) it.kgAgentPacketsBlocked + 1L else it.kgAgentPacketsBlocked,
+                ipBlocklistHits = if (isIpBlocklist) it.ipBlocklistHits + 1L else it.ipBlocklistHits,
             )
         }
     }
@@ -103,6 +143,29 @@ object VpnStatusManager {
     fun addMobileRoutedBytes(bytes: Long) {
         if (bytes <= 0L) return
         _state.update { it.copy(bytesRoutedMobile = it.bytesRoutedMobile + bytes) }
+    }
+
+    /**
+     * Orders real underlying networks with the active default transport FIRST so Android's
+     * VpnService switches cleanly between Wi-Fi and mobile data without altering firewall rules.
+     */
+    fun <T : Any> orderUnderlyingNetworkHandles(
+        activeTransport: ActiveTransport,
+        wifiHandle: T?,
+        cellularHandle: T?,
+    ): List<T> = when (activeTransport) {
+        ActiveTransport.CELLULAR -> listOfNotNull(cellularHandle, wifiHandle)
+        ActiveTransport.WIFI -> listOfNotNull(wifiHandle, cellularHandle)
+        else -> listOfNotNull(wifiHandle, cellularHandle)
+    }.distinct()
+
+    fun orderUnderlyingNetworks(netState: DeviceNetworkState): Array<Network>? {
+        val ordered = orderUnderlyingNetworkHandles(
+            activeTransport = netState.activeDefaultTransport,
+            wifiHandle = netState.wifiNetworkHandle,
+            cellularHandle = netState.cellularNetworkHandle,
+        )
+        return if (ordered.isEmpty()) null else ordered.toTypedArray()
     }
 
     fun computeCapturedTargets(
@@ -114,11 +177,50 @@ object VpnStatusManager {
         installedPackages: Set<String> = emptySet(),
         systemPackages: Set<String> = emptySet(),
         blockUnlistedSystemOnMobile: Boolean = false,
+        panicFreezeActive: Boolean = false,
+        screenOffLockdown: Boolean = false,
+        isScreenOff: Boolean = false,
+        enforceIpBlocklist: Boolean = false,
     ): List<CapturedAppTarget> {
         val targets = mutableListOf<CapturedAppTarget>()
         val seenPackages = HashSet<String>()
         val ruledPackages = HashSet<String>()
+        val bypassedPackages = HashSet<String>()
         val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customHardBlockedPackages)
+
+        // Panic Freeze: temporarily block every installed & ruled app without deleting saved rules
+        if (panicFreezeActive) {
+            val allPkgs = LinkedHashSet<String>()
+            allPkgs.addAll(installedPackages)
+            rules.forEach { allPkgs.add(it.packageName) }
+            if (forceBlockKgAgent) {
+                allPkgs.addAll(KgAgentBlocker.CANONICAL_PACKAGES)
+                customHardBlockedPackages.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+                    .forEach { allPkgs.add(it) }
+            }
+            for (pkg in allPkgs) {
+                if (seenPackages.add(pkg)) {
+                    val rule = rules.firstOrNull { it.packageName == pkg }
+                    val isKg = forceBlockKgAgent && KgAgentBlocker.isHardBlocked(
+                        pkg,
+                        rule?.appName.orEmpty(),
+                        normalizedCustom,
+                    )
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = pkg,
+                            appName = rule?.appName?.takeIf { it.isNotBlank() }
+                                ?: if (KgAgentBlocker.isKgAgentPackage(pkg)) KgAgentBlocker.displayNameFor(pkg) else pkg,
+                            mode = NetworkMode.BLOCKED,
+                            disposition = CaptureDisposition.BLOCK_OFFLINE,
+                            allowLan = false,
+                            isHardBlockedKgAgent = isKg,
+                        ),
+                    )
+                }
+            }
+            return targets
+        }
 
         for (rule in rules) {
             ruledPackages.add(rule.packageName)
@@ -148,7 +250,10 @@ object VpnStatusManager {
             }
 
             // Explicit VPN bypass always stays outside the tunnel (except hard-blocked KG Agent)
-            if (rule.bypassVpn) continue
+            if (rule.bypassVpn) {
+                bypassedPackages.add(rule.packageName)
+                continue
+            }
 
             when (rule.networkMode) {
                 NetworkMode.AUTO -> {
@@ -284,8 +389,9 @@ object VpnStatusManager {
             }
         }
 
-        // InviZible Pro-style default-deny Whitelist mode: any unlisted installed app is blocked
-        if (isWhitelistMode && installedPackages.isNotEmpty()) {
+        // InviZible Pro-style default-deny Whitelist mode OR Screen-Off Standby Lockdown
+        val defaultDenyActive = (isWhitelistMode || (screenOffLockdown && isScreenOff)) && installedPackages.isNotEmpty()
+        if (defaultDenyActive) {
             for (pkg in installedPackages) {
                 if (pkg in ruledPackages) continue
                 if (seenPackages.add(pkg)) {
@@ -311,6 +417,24 @@ object VpnStatusManager {
                             appName = pkg,
                             mode = NetworkMode.WIFI_ONLY,
                             disposition = CaptureDisposition.BLOCK_WRONG_NETWORK,
+                            allowLan = true,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // Capture remaining non-bypassed installed apps when IP/CIDR blocklist is active
+        if (enforceIpBlocklist && installedPackages.isNotEmpty()) {
+            for (pkg in installedPackages) {
+                if (pkg in bypassedPackages) continue
+                if (seenPackages.add(pkg)) {
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = pkg,
+                            appName = pkg,
+                            mode = NetworkMode.AUTO,
+                            disposition = CaptureDisposition.FORWARD_DEFAULT,
                             allowLan = true,
                         ),
                     )
