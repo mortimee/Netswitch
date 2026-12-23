@@ -9,11 +9,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -45,6 +47,7 @@ class AppNetworkVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
     private var quotaMonitorJob: Job? = null
+    private var standbyHealthJob: Job? = null
     private val quotaTriggerLock = Any()
 
     private var tunInterface: ParcelFileDescriptor? = null
@@ -54,10 +57,28 @@ class AppNetworkVpnService : VpnService() {
     @Volatile
     private var intentionalStop = false
     private var packageReceiverRegistered = false
+    private var standbyReceiverRegistered = false
+    @Volatile
+    private var cachedInstalledPackages: Set<String> = emptySet()
+    @Volatile
+    private var cachedSystemPackages: Set<String> = emptySet()
 
     private lateinit var networkMonitor: NetworkMonitor
     private lateinit var rulesRepository: RulesRepository
     private lateinit var kgQuotaManager: KgAgentQuotaManager
+
+    private val standbyHealthReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intentionalStop || !EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) return
+            EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService)
+            EnforcementPrefs.scheduleWatchdog(this@AppNetworkVpnService)
+            if (tunInterface == null || forwarder?.isHealthy() != true) {
+                VpnStatusManager.recordSelfHeal()
+                lastSignature = null
+                reloadTrigger.value += 1
+            }
+        }
+    }
 
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -76,7 +97,10 @@ class AppNetworkVpnService : VpnService() {
                     }
                 }
                 lastSignature = null
-                reloadTrigger.value += 1
+                serviceScope.launch {
+                    refreshInstalledPackageCache()
+                    reloadTrigger.value += 1
+                }
             }
         }
     }
@@ -90,8 +114,10 @@ class AppNetworkVpnService : VpnService() {
         kgQuotaManager = KgAgentQuotaManager(this)
         KgAgentQuotaManager.ensureAlertChannel(this)
         VpnStatusManager.updateKgAgentQuota(kgQuotaManager.snapshot())
+        refreshInstalledPackageCache()
         createNotificationChannel()
         registerPackageReceiver()
+        registerStandbyHealthReceiver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -150,6 +176,7 @@ class AppNetworkVpnService : VpnService() {
             reloadTrigger.value += 1
         }
         startQuotaMonitorIfNeeded()
+        startStandbyHealthMonitorIfNeeded()
         return START_STICKY
     }
 
@@ -167,11 +194,14 @@ class AppNetworkVpnService : VpnService() {
 
     override fun onDestroy() {
         unregisterPackageReceiver()
+        unregisterStandbyHealthReceiver()
         teardownTunnel()
         monitorJob?.cancel()
         monitorJob = null
         quotaMonitorJob?.cancel()
         quotaMonitorJob = null
+        standbyHealthJob?.cancel()
+        standbyHealthJob = null
         serviceScope.cancel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
@@ -189,6 +219,8 @@ class AppNetworkVpnService : VpnService() {
         }
         quotaMonitorJob?.cancel()
         quotaMonitorJob = null
+        standbyHealthJob?.cancel()
+        standbyHealthJob = null
         teardownTunnel()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
@@ -196,17 +228,26 @@ class AppNetworkVpnService : VpnService() {
         stopSelf()
     }
 
-    private fun reconfigureTunnel(
+    private suspend fun reconfigureTunnel(
         rules: List<AppRuleEntity>,
         netState: DeviceNetworkState,
     ) {
+        if (cachedInstalledPackages.isEmpty()) {
+            refreshInstalledPackageCache()
+        }
         val forceBlockKgAgent = EnforcementPrefs.isKgAgentHardBlockEnabled(this)
         val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this)
+        val isWhitelistMode = EnforcementPrefs.isWhitelistMode(this)
+        val blockUnlistedSystemOnMobile = EnforcementPrefs.isBlockUnlistedSystemOnMobileEnabled(this)
         val capturedTargets = VpnStatusManager.computeCapturedTargets(
             rules = rules,
             networkState = netState,
             forceBlockKgAgent = forceBlockKgAgent,
             customHardBlockedPackages = customHardBlocked,
+            isWhitelistMode = isWhitelistMode,
+            installedPackages = cachedInstalledPackages,
+            systemPackages = cachedSystemPackages,
+            blockUnlistedSystemOnMobile = blockUnlistedSystemOnMobile,
         )
         val cellularAvailable = netState.cellularNetworkHandle != null
         VpnStatusManager.updateRuleSummary(
@@ -217,6 +258,8 @@ class AppNetworkVpnService : VpnService() {
 
         val signature = buildString {
             append(forceBlockKgAgent).append('|')
+            append(isWhitelistMode).append('|')
+            append(blockUnlistedSystemOnMobile).append('|')
             append(customHardBlocked.sorted().joinToString(",")).append('|')
             append(netState.wifiConnected).append('|')
             append(netState.cellularNetworkHandle?.toString() ?: "none").append('|')
@@ -231,41 +274,55 @@ class AppNetworkVpnService : VpnService() {
                     .append(';')
             }
         }
-        if (signature == lastSignature && tunInterface != null) {
+        if (signature == lastSignature && tunInterface != null && forwarder?.isHealthy() == true) {
+            applyUnderlyingNetworks(netState)
             return
         }
         lastSignature = signature
 
         teardownTunnel()
 
-        val builder = createTunnelBuilder(capturedTargets, includeIpv6 = true)
-        var established = try {
-            builder.establish()
-        } catch (_: Exception) {
-            null
-        }
-
-        // Fallback to IPv4-only if the device kernel refuses IPv6 routes
-        if (established == null) {
-            val ipv4Builder = createTunnelBuilder(capturedTargets, includeIpv6 = false)
+        var established: ParcelFileDescriptor? = null
+        var attempt = 0
+        while (established == null && attempt < 3 && !intentionalStop) {
+            val builder = createTunnelBuilder(capturedTargets, includeIpv6 = true)
             established = try {
-                ipv4Builder.establish()
-            } catch (e: Exception) {
-                VpnStatusManager.updateServiceRunning(running = false, error = e.message)
+                builder.establish()
+            } catch (_: Exception) {
                 null
+            }
+            if (established == null) {
+                val ipv4Builder = createTunnelBuilder(capturedTargets, includeIpv6 = false)
+                established = try {
+                    ipv4Builder.establish()
+                } catch (e: Exception) {
+                    VpnStatusManager.updateServiceRunning(running = false, error = e.message)
+                    null
+                }
+            }
+            if (established == null) {
+                attempt++
+                if (attempt < 3) delay(700L * attempt)
             }
         }
 
         if (established == null) {
+            val needsAuth = VpnService.prepare(this) != null
             VpnStatusManager.updateServiceRunning(
                 running = false,
-                error = "VPN authorization required",
+                error = if (needsAuth) "VPN authorization required" else "Tunnel busy — retrying",
             )
-            stopSelf()
+            if (needsAuth) {
+                stopSelf()
+            } else if (!intentionalStop && EnforcementPrefs.isShieldDesired(this)) {
+                EnforcementPrefs.scheduleFastRecovery(this)
+            }
             return
         }
 
         tunInterface = established
+        VpnStatusManager.updateServiceRunning(running = true, error = null)
+        applyUnderlyingNetworks(netState)
         val newForwarder = TunPacketForwarder(
             vpnService = this,
             tunFd = established,
@@ -317,6 +374,9 @@ class AppNetworkVpnService : VpnService() {
             .addRoute("0.0.0.0", 0)
             .addDnsServer("1.1.1.1")
             .addDnsServer("8.8.8.8")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
 
         if (includeIpv6) {
             builder
@@ -363,6 +423,74 @@ class AppNetworkVpnService : VpnService() {
         if (!packageReceiverRegistered) return
         runCatching { unregisterReceiver(packageChangeReceiver) }
         packageReceiverRegistered = false
+    }
+
+    private fun registerStandbyHealthReceiver() {
+        if (standbyReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            standbyHealthReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        standbyReceiverRegistered = true
+    }
+
+    private fun unregisterStandbyHealthReceiver() {
+        if (!standbyReceiverRegistered) return
+        runCatching { unregisterReceiver(standbyHealthReceiver) }
+        standbyReceiverRegistered = false
+    }
+
+    private fun applyUnderlyingNetworks(netState: DeviceNetworkState) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            val active = listOfNotNull(netState.wifiNetworkHandle, netState.cellularNetworkHandle)
+            runCatching {
+                setUnderlyingNetworks(if (active.isEmpty()) null else active.toTypedArray())
+            }
+        }
+    }
+
+    private fun refreshInstalledPackageCache() {
+        runCatching {
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                PackageManager.MATCH_UNINSTALLED_PACKAGES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_UNINSTALLED_PACKAGES
+            }
+            val all = packageManager.getInstalledApplications(flags)
+                .filter { it.packageName != packageName }
+            cachedInstalledPackages = all.map { it.packageName }.toSet()
+            cachedSystemPackages = all.filter {
+                (it.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0 ||
+                    it.uid < android.os.Process.FIRST_APPLICATION_UID
+            }.map { it.packageName }.toSet()
+        }
+    }
+
+    private fun startStandbyHealthMonitorIfNeeded() {
+        if (standbyHealthJob?.isActive == true) return
+        standbyHealthJob = serviceScope.launch {
+            while (!intentionalStop) {
+                delay(STANDBY_HEALTH_INTERVAL_MS)
+                if (!EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) continue
+                EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService)
+                EnforcementPrefs.scheduleWatchdog(this@AppNetworkVpnService)
+                if (tunInterface == null || forwarder?.isHealthy() != true) {
+                    VpnStatusManager.recordSelfHeal()
+                    lastSignature = null
+                    reloadTrigger.value += 1
+                }
+            }
+        }
     }
 
     private fun teardownTunnel() {
@@ -516,8 +644,10 @@ class AppNetworkVpnService : VpnService() {
             .setSmallIcon(R.drawable.ic_tile_netswitch)
             .setContentTitle(getString(R.string.vpn_notification_title))
             .setContentText(contentText)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openPending)
             .addAction(0, getString(R.string.vpn_action_stop), pausePending)
@@ -556,6 +686,7 @@ class AppNetworkVpnService : VpnService() {
         const val ACTION_REFRESH_NOTIFICATION = "com.example.vpn.ACTION_REFRESH_NOTIFICATION"
         const val ACTION_RELOAD_RULES = "com.example.vpn.ACTION_RELOAD_RULES"
         private const val QUOTA_SAMPLE_INTERVAL_MS = 15_000L
+        private const val STANDBY_HEALTH_INTERVAL_MS = 60_000L
 
         fun startService(context: Context) {
             EnforcementPrefs.setShieldDesired(context, true)

@@ -110,12 +110,18 @@ object VpnStatusManager {
         networkState: DeviceNetworkState,
         forceBlockKgAgent: Boolean = true,
         customHardBlockedPackages: Set<String> = emptySet(),
+        isWhitelistMode: Boolean = false,
+        installedPackages: Set<String> = emptySet(),
+        systemPackages: Set<String> = emptySet(),
+        blockUnlistedSystemOnMobile: Boolean = false,
     ): List<CapturedAppTarget> {
         val targets = mutableListOf<CapturedAppTarget>()
         val seenPackages = HashSet<String>()
+        val ruledPackages = HashSet<String>()
         val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customHardBlockedPackages)
 
         for (rule in rules) {
+            ruledPackages.add(rule.packageName)
             val isHardBlocked = forceBlockKgAgent &&
                 KgAgentBlocker.isHardBlocked(rule.packageName, rule.appName, normalizedCustom)
             if (isHardBlocked) {
@@ -272,6 +278,40 @@ object VpnStatusManager {
                             disposition = CaptureDisposition.BLOCK_OFFLINE,
                             allowLan = false,
                             isHardBlockedKgAgent = true,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // InviZible Pro-style default-deny Whitelist mode: any unlisted installed app is blocked
+        if (isWhitelistMode && installedPackages.isNotEmpty()) {
+            for (pkg in installedPackages) {
+                if (pkg in ruledPackages) continue
+                if (seenPackages.add(pkg)) {
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = pkg,
+                            appName = pkg,
+                            mode = NetworkMode.BLOCKED,
+                            disposition = CaptureDisposition.BLOCK_OFFLINE,
+                            allowLan = false,
+                        ),
+                    )
+                }
+            }
+        } else if (blockUnlistedSystemOnMobile && !networkState.wifiConnected && systemPackages.isNotEmpty()) {
+            // Prevent unlisted system apps from silently routing mobile data during standby
+            for (pkg in systemPackages) {
+                if (pkg in ruledPackages) continue
+                if (seenPackages.add(pkg)) {
+                    targets.add(
+                        CapturedAppTarget(
+                            packageName = pkg,
+                            appName = pkg,
+                            mode = NetworkMode.WIFI_ONLY,
+                            disposition = CaptureDisposition.BLOCK_WRONG_NETWORK,
+                            allowLan = true,
                         ),
                     )
                 }

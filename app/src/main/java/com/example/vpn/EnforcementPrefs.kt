@@ -2,6 +2,9 @@ package com.example.vpn
 
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.VpnService
@@ -11,7 +14,8 @@ import android.os.SystemClock
 
 /**
  * Persists continuous background enforcement preferences (auto-resume on boot,
- * watchdog recovery, KG Agent hard-block) and schedules lightweight watchdog checks.
+ * Doze-resilient watchdog recovery, InviZible Pro whitelist & system mobile-data
+ * guards, KG Agent hard-block) and schedules dual AlarmManager + JobScheduler watchdogs.
  */
 object EnforcementPrefs {
     private const val PREFS_NAME = "netswitch_firewall_prefs"
@@ -19,12 +23,15 @@ object EnforcementPrefs {
     private const val KEY_KG_AGENT_HARD_BLOCK = "kg_agent_hard_block_enabled"
     private const val KEY_CUSTOM_HARD_BLOCKED = "custom_hard_blocked_packages"
     private const val KEY_AUTO_RESTART_BOOT = "auto_restart_on_boot"
+    private const val KEY_WHITELIST_MODE = "is_whitelist_mode"
+    private const val KEY_BLOCK_SYSTEM_MOBILE = "block_unlisted_system_on_mobile"
     private const val KEY_LAST_WATCHDOG_CHECK_MS = "last_watchdog_check_ms"
 
     private const val WATCHDOG_INTERVAL_MS = 15 * 60 * 1000L
     private const val FAST_RECOVERY_DELAY_MS = 1_500L
     private const val WATCHDOG_REQUEST_CODE = 7101
     private const val RECOVERY_REQUEST_CODE = 7102
+    private const val WATCHDOG_JOB_ID = 7105
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -41,6 +48,20 @@ object EnforcementPrefs {
 
     fun setKgAgentHardBlockEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_KG_AGENT_HARD_BLOCK, enabled).commit()
+    }
+
+    fun isWhitelistMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_WHITELIST_MODE, false)
+
+    fun setWhitelistMode(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_WHITELIST_MODE, enabled).commit()
+    }
+
+    fun isBlockUnlistedSystemOnMobileEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BLOCK_SYSTEM_MOBILE, true)
+
+    fun setBlockUnlistedSystemOnMobileEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_BLOCK_SYSTEM_MOBILE, enabled).commit()
     }
 
     fun getCustomHardBlockedPackages(context: Context): Set<String> {
@@ -100,26 +121,21 @@ object EnforcementPrefs {
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
+    /**
+     * Schedules both a Doze-resilient chained AlarmManager wakeup and a persisted
+     * JobScheduler periodic job so the firewall stays on standby across 17+ hours
+     * of deep Doze and process reclamation.
+     */
     fun scheduleWatchdog(context: Context) {
         val appContext = context.applicationContext
-        val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val pending = buildWatchdogPendingIntent(appContext, WATCHDOG_REQUEST_CODE)
-        val triggerAt = SystemClock.elapsedRealtime() + WATCHDOG_INTERVAL_MS
-        runCatching {
-            am.setInexactRepeating(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                triggerAt,
-                WATCHDOG_INTERVAL_MS,
-                pending,
-            )
-        }
+        scheduleAlarmWatchdog(appContext, WATCHDOG_INTERVAL_MS, WATCHDOG_REQUEST_CODE)
+        scheduleJobWatchdog(appContext)
     }
 
-    fun scheduleFastRecovery(context: Context) {
-        val appContext = context.applicationContext
-        val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val pending = buildWatchdogPendingIntent(appContext, RECOVERY_REQUEST_CODE)
-        val triggerAt = SystemClock.elapsedRealtime() + FAST_RECOVERY_DELAY_MS
+    private fun scheduleAlarmWatchdog(context: Context, delayMs: Long, requestCode: Int) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val pending = buildWatchdogPendingIntent(context, requestCode)
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pending)
@@ -129,17 +145,39 @@ object EnforcementPrefs {
         }
     }
 
+    private fun scheduleJobWatchdog(context: Context) {
+        val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        runCatching {
+            val component = ComponentName(context, VpnWatchdogJobService::class.java)
+            val job = JobInfo.Builder(WATCHDOG_JOB_ID, component)
+                .setPeriodic(WATCHDOG_INTERVAL_MS)
+                .setPersisted(true)
+                .build()
+            js.schedule(job)
+        }
+    }
+
+    fun scheduleFastRecovery(context: Context) {
+        val appContext = context.applicationContext
+        scheduleAlarmWatchdog(appContext, FAST_RECOVERY_DELAY_MS, RECOVERY_REQUEST_CODE)
+    }
+
     fun cancelWatchdog(context: Context) {
         val appContext = context.applicationContext
-        val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        runCatching { am.cancel(buildWatchdogPendingIntent(appContext, WATCHDOG_REQUEST_CODE)) }
-        runCatching { am.cancel(buildWatchdogPendingIntent(appContext, RECOVERY_REQUEST_CODE)) }
+        val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        if (am != null) {
+            runCatching { am.cancel(buildWatchdogPendingIntent(appContext, WATCHDOG_REQUEST_CODE)) }
+            runCatching { am.cancel(buildWatchdogPendingIntent(appContext, RECOVERY_REQUEST_CODE)) }
+        }
+        val js = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+        runCatching { js?.cancel(WATCHDOG_JOB_ID) }
     }
 
     fun ensureVpnRunningIfDesired(context: Context) {
         val appContext = context.applicationContext
         recordWatchdogHeartbeat(appContext)
         if (!isShieldDesired(appContext)) return
+        scheduleWatchdog(appContext)
         if (VpnStatusManager.state.value.isRunning) return
         if (VpnService.prepare(appContext) != null) return
         AppNetworkVpnService.startService(appContext)

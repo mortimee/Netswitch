@@ -96,6 +96,7 @@ data class AppsUiState(
     val autoRestartOnBootEnabled: Boolean = true,
     val isIgnoringBatteryOptimizations: Boolean = false,
     val isWhitelistMode: Boolean = false,
+    val blockUnlistedSystemOnMobile: Boolean = true,
     val showSystemApps: Boolean = true,
     val searchQuery: String = "",
     val selectedFilter: AppFilterTab = AppFilterTab.ALL,
@@ -148,7 +149,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val searchQueryFlow = MutableStateFlow("")
     private val selectedFilterFlow = MutableStateFlow(AppFilterTab.ALL)
     private val sortOrderFlow = MutableStateFlow(AppSortOrder.RULE_PRIORITY)
-    private val isWhitelistModeFlow = MutableStateFlow(prefs.getBoolean(KEY_WHITELIST_MODE, false))
+    private val isWhitelistModeFlow = MutableStateFlow(EnforcementPrefs.isWhitelistMode(application))
+    private val blockSystemMobileFlow = MutableStateFlow(EnforcementPrefs.isBlockUnlistedSystemOnMobileEnabled(application))
     private val showSystemAppsFlow = MutableStateFlow(prefs.getBoolean(KEY_SHOW_SYSTEM, true))
     private val bannerMessageFlow = MutableStateFlow<String?>(null)
     private val kgAgentHardBlockFlow = MutableStateFlow(EnforcementPrefs.isKgAgentHardBlockEnabled(application))
@@ -164,6 +166,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val status: AndroidProfileStatus,
         val crossApps: List<CrossProfileAppEntry>,
         val customHardBlocked: Set<String>,
+        val blockSystemMobile: Boolean,
     )
 
     private val profileUiParamsFlow = combine(
@@ -171,8 +174,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileStatusFlow,
         crossProfileAppsFlow,
         customHardBlockedFlow,
-    ) { scope, status, apps, customBlocked ->
-        ProfileUiParams(scope, status, apps, customBlocked)
+        blockSystemMobileFlow,
+    ) { scope, status, apps, customBlocked, blockSysMobile ->
+        ProfileUiParams(scope, status, apps, customBlocked, blockSysMobile)
     }
 
     private data class EnforcementUiParams(
@@ -336,6 +340,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoRestartOnBootEnabled = params.enforcement.autoRestartBoot,
             isIgnoringBatteryOptimizations = params.enforcement.batteryUnrestricted,
             isWhitelistMode = params.isWhitelist,
+            blockUnlistedSystemOnMobile = params.enforcement.profile.blockSystemMobile,
             showSystemApps = params.showSystem,
             searchQuery = params.query,
             selectedFilter = params.filter,
@@ -628,12 +633,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onToggleWhitelistMode(enabled: Boolean) {
         runProtectedAction {
+            EnforcementPrefs.setWhitelistMode(getApplication(), enabled)
             isWhitelistModeFlow.value = enabled
-            prefs.edit().putBoolean(KEY_WHITELIST_MODE, enabled).apply()
+            AppNetworkVpnService.reloadRulesIfRunning(getApplication())
             bannerMessageFlow.value = if (enabled) {
-                "Whitelist mode selected — allow only the apps you turn green."
+                "Whitelist mode active — unlisted apps are blocked in the VPN tunnel unless explicitly allowed."
             } else {
-                "Blacklist mode selected — block only the apps you turn red."
+                "Blacklist mode active — only blocked rules and enabled system guards are intercepted."
+            }
+        }
+    }
+
+    fun toggleBlockUnlistedSystemOnMobile(enabled: Boolean) {
+        runProtectedAction {
+            EnforcementPrefs.setBlockUnlistedSystemOnMobileEnabled(getApplication(), enabled)
+            blockSystemMobileFlow.value = enabled
+            AppNetworkVpnService.reloadRulesIfRunning(getApplication())
+            bannerMessageFlow.value = if (enabled) {
+                "Unlisted system apps will be blocked on mobile data during standby."
+            } else {
+                "Unlisted system apps allowed on mobile data unless individually blocked."
             }
         }
     }

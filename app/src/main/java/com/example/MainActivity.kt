@@ -483,6 +483,7 @@ fun NetSwitchRootScreen(
                                     navigateTo(ROUTE_APPS)
                                 },
                                 onToggleAutoRestartOnBoot = viewModel::toggleAutoRestartOnBoot,
+                                onToggleBlockSystemOnMobile = viewModel::toggleBlockUnlistedSystemOnMobile,
                                 onOpenBatterySettings = {
                                     runCatching {
                                         context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))

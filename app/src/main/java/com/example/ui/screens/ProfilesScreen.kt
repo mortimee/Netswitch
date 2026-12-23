@@ -88,6 +88,7 @@ fun ProfilesScreen(
     onOpenSecureFolder: () -> Unit = {},
     onViewSecureFolderTab: () -> Unit = {},
     onToggleAutoRestartOnBoot: (Boolean) -> Unit,
+    onToggleBlockSystemOnMobile: (Boolean) -> Unit = {},
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
     onOpenManagePassword: () -> Unit,
@@ -243,6 +244,7 @@ fun ProfilesScreen(
                 ContinuousEnforcementCard(
                     uiState = uiState,
                     onToggleAutoRestartOnBoot = onToggleAutoRestartOnBoot,
+                    onToggleBlockSystemOnMobile = onToggleBlockSystemOnMobile,
                     onOpenBatterySettings = onOpenBatterySettings,
                     onOpenAlwaysOnVpnSettings = onOpenAlwaysOnVpnSettings,
                 )
@@ -609,6 +611,7 @@ private fun KgAgentHardBlockCard(
 private fun ContinuousEnforcementCard(
     uiState: AppsUiState,
     onToggleAutoRestartOnBoot: (Boolean) -> Unit,
+    onToggleBlockSystemOnMobile: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenAlwaysOnVpnSettings: () -> Unit,
 ) {
@@ -682,6 +685,33 @@ private fun ContinuousEnforcementCard(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Block unlisted system apps on mobile data",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Stops background system apps from routing mobile data in standby unless explicitly allowed.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = uiState.blockUnlistedSystemOnMobile,
+                    onCheckedChange = onToggleBlockSystemOnMobile,
+                    modifier = Modifier.testTag("block_system_mobile_switch"),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -723,6 +753,14 @@ private fun ContinuousEnforcementCard(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
+
+            Text(
+                text = "For 24/7 standby on Samsung One UI, set Battery to Unrestricted (Never sleeping apps) and enable Always-On VPN for NetSwitch.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(

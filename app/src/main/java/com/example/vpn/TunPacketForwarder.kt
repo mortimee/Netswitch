@@ -94,6 +94,9 @@ class TunPacketForwarder(
         }, "NetSwitch-TunReader").apply { start() }
     }
 
+    fun isHealthy(): Boolean =
+        running.get() && readerThread?.isAlive == true && selectorThread?.isAlive == true
+
     fun stop() {
         running.set(false)
         runCatching { selector.wakeup() }

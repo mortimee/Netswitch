@@ -420,6 +420,100 @@ class NetSwitchRoutingTest {
         )
     }
 
+    @Test
+    fun whitelistMode_blocksUnlistedInstalledApps_andAllowsExplicitRulesAndBypass() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.allowed",
+                appName = "Allowed App",
+                mode = NetworkMode.AUTO.storageKey,
+                allowLan = true,
+                allowWifi = true,
+                allowData = true,
+                bypassVpn = false,
+            ),
+            AppRuleEntity(
+                packageName = "com.example.bypassed",
+                appName = "Bypassed App",
+                mode = NetworkMode.AUTO.storageKey,
+                allowLan = true,
+                allowWifi = true,
+                allowData = true,
+                bypassVpn = true,
+            ),
+        )
+        val installed = setOf(
+            "com.example.allowed",
+            "com.example.bypassed",
+            "com.example.unlisted.user",
+            "com.android.unlisted.system",
+        )
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            isWhitelistMode = true,
+            installedPackages = installed,
+        )
+        val capturedByPkg = captured.associateBy { it.packageName }
+        assertEquals(2, capturedByPkg.size)
+        assertTrue(!capturedByPkg.containsKey("com.example.allowed"))
+        assertTrue(!capturedByPkg.containsKey("com.example.bypassed"))
+        assertEquals(CaptureDisposition.BLOCK_OFFLINE, capturedByPkg["com.example.unlisted.user"]?.disposition)
+        assertEquals(false, capturedByPkg["com.example.unlisted.user"]?.allowLan)
+        assertEquals(CaptureDisposition.BLOCK_OFFLINE, capturedByPkg["com.android.unlisted.system"]?.disposition)
+        assertEquals(false, capturedByPkg["com.android.unlisted.system"]?.allowLan)
+    }
+
+    @Test
+    fun blockUnlistedSystemOnMobile_blocksOnlyUnlistedSystemPackagesWhenOffWifi() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.android.allowed.system",
+                appName = "Allowed System",
+                mode = NetworkMode.AUTO.storageKey,
+                allowLan = true,
+                allowWifi = true,
+                allowData = true,
+                bypassVpn = false,
+            ),
+        )
+        val installed = setOf(
+            "com.android.allowed.system",
+            "com.android.unlisted.system",
+            "com.example.unlisted.user",
+        )
+        val systemPkgs = setOf(
+            "com.android.allowed.system",
+            "com.android.unlisted.system",
+        )
+
+        val onMobile = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = false, mobileConnected = true),
+            forceBlockKgAgent = false,
+            isWhitelistMode = false,
+            installedPackages = installed,
+            systemPackages = systemPkgs,
+            blockUnlistedSystemOnMobile = true,
+        )
+        assertEquals(1, onMobile.size)
+        assertEquals("com.android.unlisted.system", onMobile.first().packageName)
+        assertEquals(CaptureDisposition.BLOCK_WRONG_NETWORK, onMobile.first().disposition)
+        assertEquals(true, onMobile.first().allowLan)
+
+        val onWifi = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            isWhitelistMode = false,
+            installedPackages = installed,
+            systemPackages = systemPkgs,
+            blockUnlistedSystemOnMobile = true,
+        )
+        assertTrue(onWifi.isEmpty())
+    }
+
     private fun verifyOnesComplement(data: ByteArray, offset: Int, length: Int): Int {
         var sum = 0L
         var i = offset
