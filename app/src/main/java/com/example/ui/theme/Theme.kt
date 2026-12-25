@@ -147,11 +147,11 @@ private val NetSwitchShapes = Shapes(
 
 @Composable
 fun NetSwitchTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-    val semanticColors = if (darkTheme) DarkSemanticColors else LightSemanticColors
+    val colorScheme = LightColorScheme
+    val semanticColors = LightSemanticColors
 
     CompositionLocalProvider(LocalNetSwitchColors provides semanticColors) {
         MaterialTheme(
