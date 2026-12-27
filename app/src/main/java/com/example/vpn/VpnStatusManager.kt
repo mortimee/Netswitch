@@ -181,6 +181,7 @@ object VpnStatusManager {
         screenOffLockdown: Boolean = false,
         isScreenOff: Boolean = false,
         enforceIpBlocklist: Boolean = false,
+        enforcePrivacyEngine: Boolean = false,
     ): List<CapturedAppTarget> {
         val targets = mutableListOf<CapturedAppTarget>()
         val seenPackages = HashSet<String>()
@@ -424,8 +425,8 @@ object VpnStatusManager {
             }
         }
 
-        // Capture remaining non-bypassed installed apps when IP/CIDR blocklist is active
-        if (enforceIpBlocklist && installedPackages.isNotEmpty()) {
+        // Capture remaining non-bypassed installed apps when IP/CIDR blocklist or privacy engine is active
+        if ((enforceIpBlocklist || enforcePrivacyEngine) && installedPackages.isNotEmpty()) {
             for (pkg in installedPackages) {
                 if (pkg in bypassedPackages) continue
                 if (seenPackages.add(pkg)) {

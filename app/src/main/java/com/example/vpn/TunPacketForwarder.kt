@@ -12,12 +12,17 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import com.example.data.NetworkMode
 import com.example.data.TrafficEventEntity
+import com.example.privacy.DohDnsResolver
+import com.example.privacy.PrivacyStatusManager
+import com.example.privacy.Socks5ProxyClient
 import com.example.security.IpBlocklistMatcher
 import com.example.security.KgAgentBlocker
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InterruptedIOException
+import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.channels.CancelledKeyException
 import java.nio.channels.ClosedSelectorException
@@ -26,7 +31,18 @@ import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+data class SocksProxyTarget(
+    val host: String,
+    val port: Int,
+    val isTor: Boolean,
+)
 
 class TunPacketForwarder(
     private val vpnService: VpnService,
@@ -38,6 +54,8 @@ class TunPacketForwarder(
     private val onKgAgentPacketBlocked: ((packageName: String, bytes: Long) -> Unit)? = null,
     private val isOnlineProvider: () -> Boolean = { true },
     private val ipBlocklistMatcher: IpBlocklistMatcher = IpBlocklistMatcher(emptyList()),
+    private val dohDnsResolver: DohDnsResolver? = null,
+    private val socksProxyProvider: (() -> SocksProxyTarget?)? = null,
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -79,12 +97,49 @@ class TunPacketForwarder(
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
     )
 
+    private data class ProxiedTcpSession(
+        val key: SessionKey,
+        val srcIp: ByteArray,
+        val dstIpBytes: ByteArray,
+        val isTor: Boolean,
+        @Volatile var socket: Socket? = null,
+        @Volatile var outStream: OutputStream? = null,
+        @Volatile var mySeq: Long,
+        @Volatile var clientAck: Long,
+        @Volatile var connected: Boolean = false,
+        @Volatile var closed: Boolean = false,
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
+    )
+
     @Volatile
     private var activeCellularNetwork: Network? = cellularNetwork
     private val udpSessions = ConcurrentHashMap<SessionKey, UdpSession>()
     private val tcpSessions = ConcurrentHashMap<SessionKey, TcpSession>()
+    private val proxiedTcpSessions = ConcurrentHashMap<SessionKey, ProxiedTcpSession>()
     private val selector: Selector = Selector.open()
     private val tunOutputLock = Any()
+
+    private val dohExecutor: ExecutorService? = if (dohDnsResolver != null) {
+        Executors.newFixedThreadPool(6) { r ->
+            Thread(r, "NetSwitch-DoH").apply { isDaemon = true }
+        }
+    } else {
+        null
+    }
+
+    private val proxyExecutor: ExecutorService? = if (socksProxyProvider != null) {
+        ThreadPoolExecutor(
+            0,
+            24,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+        ) { r ->
+            Thread(r, "NetSwitch-ProxyRelay").apply { isDaemon = true }
+        }
+    } else {
+        null
+    }
 
     private var readerThread: Thread? = null
     private var selectorThread: Thread? = null
@@ -154,8 +209,15 @@ class TunPacketForwarder(
         runCatching { selector.wakeup() }
         udpSessions.values.forEach { runCatching { it.channel.close() } }
         tcpSessions.values.forEach { runCatching { it.channel.close() } }
+        proxiedTcpSessions.values.forEach {
+            it.closed = true
+            runCatching { it.socket?.close() }
+        }
         udpSessions.clear()
         tcpSessions.clear()
+        proxiedTcpSessions.clear()
+        runCatching { dohExecutor?.shutdownNow() }
+        runCatching { proxyExecutor?.shutdownNow() }
         runCatching { selector.close() }
         readerThread?.interrupt()
         selectorThread?.interrupt()
@@ -365,31 +427,261 @@ class TunPacketForwarder(
     ) {
         val key = SessionKey(packet.version, packet.protocol, packet.srcPort, packet.dstIpString, packet.dstPort)
         if (packet.protocol == IpPacketParser.PROTO_UDP) {
-            var session = udpSessions[key]
-            if (session == null) {
-                session = createUdpSession(key, packet, target, network) ?: return
-            }
-            session.lastActiveMs = System.currentTimeMillis()
             val payload = IpPacketParser.copyPayload(rawBuffer, packet)
-            if (payload.isNotEmpty()) {
-                runCatching {
-                    session.channel.write(ByteBuffer.wrap(payload))
-                    if (eventAction == "ROUTED_MOBILE") {
-                        VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
+            if (payload.isEmpty()) return
+
+            // Intercept UDP port 53 queries via real encrypted DNS-over-HTTPS when enabled
+            val resolver = dohDnsResolver
+            val executor = dohExecutor
+            if (packet.dstPort == DohDnsResolver.DNS_PORT && resolver != null && executor != null && network == null) {
+                val srcIpCopy = packet.srcIpBytes.copyOf()
+                val dstIpCopy = packet.dstIpBytes.copyOf()
+                val srcPort = packet.srcPort
+                val dstPort = packet.dstPort
+                val submitted = runCatching {
+                    executor.execute {
+                        if (!running.get()) return@execute
+                        val dnsReply = resolver.resolve(payload)
+                        if (dnsReply != null && running.get()) {
+                            val respPkt = IpPacketParser.buildUdpResponse(
+                                srcIp = dstIpCopy,
+                                dstIp = srcIpCopy,
+                                srcPort = dstPort,
+                                dstPort = srcPort,
+                                payload = dnsReply,
+                                payloadLength = dnsReply.size,
+                            )
+                            writeToTun(tunOut, respPkt)
+                        } else if (running.get()) {
+                            // Safe fallback to normal UDP if DoH endpoint temporarily unreachable
+                            forwardRawUdpPayload(key, packet, payload, target, null, eventAction, logEvent)
+                        }
                     }
-                    if (logEvent) {
-                        emitThrottledEvent(
-                            target = target,
-                            action = eventAction,
-                            protocol = formatProtocolLabel(packet),
-                            destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
-                            bytes = payload.size.toLong(),
-                        )
-                    }
+                }.isSuccess
+                if (submitted) return
+            }
+
+            forwardRawUdpPayload(key, packet, payload, target, network, eventAction, logEvent)
+        } else if (packet.protocol == IpPacketParser.PROTO_TCP) {
+            val isLan = IpPacketParser.isLanAddress(packet.dstIpBytes)
+            val proxyTarget = if (network == null && !isLan) socksProxyProvider?.invoke() else null
+            if (proxiedTcpSessions.containsKey(key) || (proxyTarget != null && (packet.tcpFlags and IpPacketParser.TCP_SYN) != 0 && (packet.tcpFlags and IpPacketParser.TCP_ACK) == 0)) {
+                handleProxiedTcpPacket(rawBuffer, packet, key, proxyTarget, tunOut)
+                return
+            }
+            handleTcpClientPacket(rawBuffer, packet, key, target, network, tunOut, logEvent)
+        }
+    }
+
+    private fun forwardRawUdpPayload(
+        key: SessionKey,
+        packet: IpPacketParser.ParsedIpPacket,
+        payload: ByteArray,
+        target: CapturedAppTarget,
+        network: Network?,
+        eventAction: String,
+        logEvent: Boolean,
+    ) {
+        var session = udpSessions[key]
+        if (session == null) {
+            session = createUdpSession(key, packet, target, network) ?: return
+        }
+        session.lastActiveMs = System.currentTimeMillis()
+        runCatching {
+            session.channel.write(ByteBuffer.wrap(payload))
+            if (eventAction == "ROUTED_MOBILE") {
+                VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
+            }
+            if (logEvent) {
+                emitThrottledEvent(
+                    target = target,
+                    action = eventAction,
+                    protocol = formatProtocolLabel(packet),
+                    destination = IpPacketParser.formatEndpoint(packet.dstIpString, packet.dstPort),
+                    bytes = payload.size.toLong(),
+                )
+            }
+        }
+    }
+
+    private fun handleProxiedTcpPacket(
+        rawBuffer: ByteArray,
+        packet: IpPacketParser.ParsedIpPacket,
+        key: SessionKey,
+        proxyTarget: SocksProxyTarget?,
+        tunOut: FileOutputStream,
+    ) {
+        if ((packet.tcpFlags and IpPacketParser.TCP_RST) != 0) {
+            proxiedTcpSessions.remove(key)?.let {
+                it.closed = true
+                runCatching { it.socket?.close() }
+            }
+            return
+        }
+
+        if ((packet.tcpFlags and IpPacketParser.TCP_SYN) != 0 && (packet.tcpFlags and IpPacketParser.TCP_ACK) == 0) {
+            val proxy = proxyTarget ?: return
+            val executor = proxyExecutor ?: return
+            proxiedTcpSessions.remove(key)?.let {
+                it.closed = true
+                runCatching { it.socket?.close() }
+            }
+            val session = ProxiedTcpSession(
+                key = key,
+                srcIp = packet.srcIpBytes.copyOf(),
+                dstIpBytes = packet.dstIpBytes.copyOf(),
+                isTor = proxy.isTor,
+                mySeq = (System.nanoTime() and 0x7FFFFFFFL),
+                clientAck = (packet.tcpSeq + 1L) and 0xFFFFFFFFL,
+            )
+            proxiedTcpSessions[key] = session
+            val submitted = runCatching {
+                executor.execute {
+                    runProxiedTcpWorker(session, proxy, packet, tunOut)
+                }
+            }.isSuccess
+            if (!submitted) {
+                proxiedTcpSessions.remove(key)
+                writeToTun(tunOut, IpPacketParser.buildTcpRstReply(packet))
+            }
+            return
+        }
+
+        val session = proxiedTcpSessions[key] ?: return
+        session.lastActiveMs = System.currentTimeMillis()
+
+        if ((packet.tcpFlags and IpPacketParser.TCP_FIN) != 0) {
+            session.clientAck = (packet.tcpSeq + packet.payloadLength + 1L) and 0xFFFFFFFFL
+            val ack = IpPacketParser.buildTcpPacket(
+                srcIp = session.dstIpBytes,
+                dstIp = session.srcIp,
+                srcPort = key.dstPort,
+                dstPort = key.srcPort,
+                seqNum = session.mySeq,
+                ackNum = session.clientAck,
+                flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK,
+            )
+            writeToTun(tunOut, ack)
+            session.closed = true
+            proxiedTcpSessions.remove(key)
+            runCatching { session.socket?.close() }
+            return
+        }
+
+        if (packet.payloadLength > 0 && session.connected && !session.closed) {
+            val payload = IpPacketParser.copyPayload(rawBuffer, packet)
+            val out = session.outStream ?: return
+            session.clientAck = (packet.tcpSeq + payload.size) and 0xFFFFFFFFL
+            runCatching {
+                synchronized(session) {
+                    out.write(payload)
+                    out.flush()
+                }
+                val ackPkt = IpPacketParser.buildTcpPacket(
+                    srcIp = session.dstIpBytes,
+                    dstIp = session.srcIp,
+                    srcPort = key.dstPort,
+                    dstPort = key.srcPort,
+                    seqNum = session.mySeq,
+                    ackNum = session.clientAck,
+                    flags = IpPacketParser.TCP_ACK,
+                )
+                writeToTun(tunOut, ackPkt)
+            }.onFailure {
+                session.closed = true
+                proxiedTcpSessions.remove(key)
+                runCatching { session.socket?.close() }
+                writeToTun(tunOut, IpPacketParser.buildTcpRstReply(packet))
+            }
+        }
+    }
+
+    private fun runProxiedTcpWorker(
+        session: ProxiedTcpSession,
+        proxy: SocksProxyTarget,
+        synPacket: IpPacketParser.ParsedIpPacket,
+        tunOut: FileOutputStream,
+    ) {
+        var sock: Socket? = null
+        try {
+            sock = Socket()
+            vpnService.protect(sock)
+            sock.connect(InetSocketAddress(proxy.host, proxy.port), 3_000)
+            sock.soTimeout = 0
+            val ok = Socks5ProxyClient.performConnectHandshake(
+                socket = sock,
+                dstIpBytes = session.dstIpBytes,
+                dstPort = session.key.dstPort,
+                timeoutMs = 8_000,
+            )
+            if (!ok || session.closed || !running.get()) {
+                if (proxy.isTor) PrivacyStatusManager.recordTorError() else PrivacyStatusManager.recordI2pError()
+                writeToTun(tunOut, IpPacketParser.buildTcpRstReply(synPacket))
+                return
+            }
+
+            session.socket = sock
+            session.outStream = sock.getOutputStream()
+            session.connected = true
+            if (proxy.isTor) PrivacyStatusManager.recordTorConnection() else PrivacyStatusManager.recordI2pConnection()
+
+            val synAck = IpPacketParser.buildTcpPacket(
+                srcIp = session.dstIpBytes,
+                dstIp = session.srcIp,
+                srcPort = session.key.dstPort,
+                dstPort = session.key.srcPort,
+                seqNum = session.mySeq,
+                ackNum = session.clientAck,
+                flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
+            )
+            session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
+            writeToTun(tunOut, synAck)
+
+            val input = sock.getInputStream()
+            val buf = ByteArray(16384)
+            while (running.get() && !session.closed) {
+                val n = input.read(buf)
+                if (n < 0) {
+                    val fin = IpPacketParser.buildTcpPacket(
+                        srcIp = session.dstIpBytes,
+                        dstIp = session.srcIp,
+                        srcPort = session.key.dstPort,
+                        dstPort = session.key.srcPort,
+                        seqNum = session.mySeq,
+                        ackNum = session.clientAck,
+                        flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK,
+                    )
+                    writeToTun(tunOut, fin)
+                    break
+                }
+                if (n > 0) {
+                    session.lastActiveMs = System.currentTimeMillis()
+                    val resp = IpPacketParser.buildTcpPacket(
+                        srcIp = session.dstIpBytes,
+                        dstIp = session.srcIp,
+                        srcPort = session.key.dstPort,
+                        dstPort = session.key.srcPort,
+                        seqNum = session.mySeq,
+                        ackNum = session.clientAck,
+                        flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
+                        payload = buf,
+                        payloadLength = n,
+                    )
+                    session.mySeq = (session.mySeq + n) and 0xFFFFFFFFL
+                    writeToTun(tunOut, resp)
                 }
             }
-        } else if (packet.protocol == IpPacketParser.PROTO_TCP) {
-            handleTcpClientPacket(rawBuffer, packet, key, target, network, tunOut, logEvent)
+        } catch (_: Exception) {
+            if (!session.connected) {
+                if (proxy.isTor) PrivacyStatusManager.recordTorError() else PrivacyStatusManager.recordI2pError()
+            }
+            if (!session.closed && running.get()) {
+                writeToTun(tunOut, IpPacketParser.buildTcpRstReply(synPacket))
+            }
+        } finally {
+            session.closed = true
+            proxiedTcpSessions.remove(session.key)
+            runCatching { sock?.close() }
         }
     }
 

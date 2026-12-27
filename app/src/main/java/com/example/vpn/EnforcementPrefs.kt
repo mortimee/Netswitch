@@ -11,6 +11,8 @@ import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import com.example.privacy.DnsProvider
+import com.example.privacy.PrivacyConfig
 
 /**
  * Persists continuous background enforcement preferences (auto-resume on boot,
@@ -30,6 +32,15 @@ object EnforcementPrefs {
     private const val KEY_PANIC_FREEZE = "panic_freeze_active"
     private const val KEY_BLOCKED_IP_ENTRIES = "blocked_ip_cidr_entries"
     private const val KEY_LAST_WATCHDOG_CHECK_MS = "last_watchdog_check_ms"
+    private const val KEY_PRIVACY_TOR_ENABLED = "privacy_tor_enabled"
+    private const val KEY_PRIVACY_DNS_ENABLED = "privacy_dns_enabled"
+    private const val KEY_PRIVACY_I2P_ENABLED = "privacy_i2p_enabled"
+    private const val KEY_PRIVACY_DNS_PROVIDER = "privacy_dns_provider"
+    private const val KEY_PRIVACY_CUSTOM_DOH_URL = "privacy_custom_doh_url"
+    private const val KEY_PRIVACY_TOR_HOST = "privacy_tor_host"
+    private const val KEY_PRIVACY_TOR_PORT = "privacy_tor_port"
+    private const val KEY_PRIVACY_I2P_HOST = "privacy_i2p_host"
+    private const val KEY_PRIVACY_I2P_PORT = "privacy_i2p_port"
 
     private const val WATCHDOG_INTERVAL_MS = 15 * 60 * 1000L
     private const val FAST_RECOVERY_DELAY_MS = 1_500L
@@ -168,6 +179,39 @@ object EnforcementPrefs {
 
     fun getLastWatchdogHeartbeat(context: Context): Long =
         prefs(context).getLong(KEY_LAST_WATCHDOG_CHECK_MS, 0L)
+
+    fun getPrivacyConfig(context: Context): PrivacyConfig {
+        val p = prefs(context)
+        return PrivacyConfig(
+            torEnabled = p.getBoolean(KEY_PRIVACY_TOR_ENABLED, false),
+            dnsEnabled = p.getBoolean(KEY_PRIVACY_DNS_ENABLED, false),
+            i2pEnabled = p.getBoolean(KEY_PRIVACY_I2P_ENABLED, false),
+            dnsProvider = DnsProvider.fromId(p.getString(KEY_PRIVACY_DNS_PROVIDER, null)),
+            customDohUrl = p.getString(KEY_PRIVACY_CUSTOM_DOH_URL, "").orEmpty(),
+            torHost = p.getString(KEY_PRIVACY_TOR_HOST, PrivacyConfig.DEFAULT_LOCAL_HOST)
+                ?.takeIf { it.isNotBlank() } ?: PrivacyConfig.DEFAULT_LOCAL_HOST,
+            torPort = p.getInt(KEY_PRIVACY_TOR_PORT, PrivacyConfig.DEFAULT_TOR_SOCKS_PORT)
+                .takeIf { it in 1..65535 } ?: PrivacyConfig.DEFAULT_TOR_SOCKS_PORT,
+            i2pHost = p.getString(KEY_PRIVACY_I2P_HOST, PrivacyConfig.DEFAULT_LOCAL_HOST)
+                ?.takeIf { it.isNotBlank() } ?: PrivacyConfig.DEFAULT_LOCAL_HOST,
+            i2pPort = p.getInt(KEY_PRIVACY_I2P_PORT, PrivacyConfig.DEFAULT_I2P_SOCKS_PORT)
+                .takeIf { it in 1..65535 } ?: PrivacyConfig.DEFAULT_I2P_SOCKS_PORT,
+        )
+    }
+
+    fun savePrivacyConfig(context: Context, config: PrivacyConfig) {
+        prefs(context).edit()
+            .putBoolean(KEY_PRIVACY_TOR_ENABLED, config.torEnabled)
+            .putBoolean(KEY_PRIVACY_DNS_ENABLED, config.dnsEnabled)
+            .putBoolean(KEY_PRIVACY_I2P_ENABLED, config.i2pEnabled)
+            .putString(KEY_PRIVACY_DNS_PROVIDER, config.dnsProvider.id)
+            .putString(KEY_PRIVACY_CUSTOM_DOH_URL, config.customDohUrl.trim())
+            .putString(KEY_PRIVACY_TOR_HOST, config.torHost.trim().ifEmpty { PrivacyConfig.DEFAULT_LOCAL_HOST })
+            .putInt(KEY_PRIVACY_TOR_PORT, config.torPort.coerceIn(1, 65535))
+            .putString(KEY_PRIVACY_I2P_HOST, config.i2pHost.trim().ifEmpty { PrivacyConfig.DEFAULT_LOCAL_HOST })
+            .putInt(KEY_PRIVACY_I2P_PORT, config.i2pPort.coerceIn(1, 65535))
+            .commit()
+    }
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false

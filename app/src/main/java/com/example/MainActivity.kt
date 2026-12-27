@@ -30,9 +30,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.MonitorHeart
+import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.VpnLock
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -69,10 +71,12 @@ import androidx.navigation.compose.rememberNavController
 import com.example.profile.FirewallProfileScope
 import com.example.security.KgAgentQuotaManager
 import com.example.ui.MainViewModel
+import com.example.ui.PrivacyViewModel
 import com.example.ui.components.InstallActivationScreen
 import com.example.ui.components.ManageFirewallPasswordDialog
 import com.example.ui.components.UnlockFirewallDialog
 import com.example.ui.screens.InvizibleStyleFirewallScreen
+import com.example.ui.screens.PrivacySuiteScreen
 import com.example.ui.screens.ProfilesScreen
 import com.example.ui.screens.TrafficMonitorScreen
 import com.example.ui.theme.NetSwitchTheme
@@ -83,6 +87,7 @@ import java.util.Date
 import java.util.Locale
 
 const val ROUTE_APPS = "apps"
+const val ROUTE_PRIVACY = "privacy"
 const val ROUTE_PROFILES = "profiles"
 const val ROUTE_MONITOR = "monitor"
 
@@ -103,6 +108,13 @@ private val TOP_DESTINATIONS = listOf(
         testTag = "nav_tab_apps",
     ),
     TopLevelDestination(
+        route = ROUTE_PRIVACY,
+        labelRes = R.string.nav_privacy,
+        selectedIcon = Icons.Filled.VpnLock,
+        unselectedIcon = Icons.Outlined.VpnLock,
+        testTag = "nav_tab_privacy",
+    ),
+    TopLevelDestination(
         route = ROUTE_PROFILES,
         labelRes = R.string.nav_profiles,
         selectedIcon = Icons.Filled.AutoFixHigh,
@@ -120,6 +132,7 @@ private val TOP_DESTINATIONS = listOf(
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
+    private val privacyViewModel: PrivacyViewModel by viewModels()
     private var autoRequestVpnState by mutableStateOf(false)
     private var pauseRequestTokenState by mutableStateOf(0)
     private var displayManager: DisplayManager? = null
@@ -144,6 +157,7 @@ class MainActivity : ComponentActivity() {
             NetSwitchTheme {
                 NetSwitchRootScreen(
                     viewModel = viewModel,
+                    privacyViewModel = privacyViewModel,
                     autoRequestVpn = autoRequestVpnState,
                     pauseRequestToken = pauseRequestTokenState,
                 )
@@ -254,12 +268,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun NetSwitchRootScreen(
     viewModel: MainViewModel,
+    privacyViewModel: PrivacyViewModel,
     autoRequestVpn: Boolean,
     pauseRequestToken: Int,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val privacyUiState by privacyViewModel.uiState.collectAsStateWithLifecycle()
     val securityState by viewModel.securityState.collectAsStateWithLifecycle()
     val trafficEvents by viewModel.trafficEvents.collectAsStateWithLifecycle()
 
@@ -382,7 +398,7 @@ fun NetSwitchRootScreen(
             modifier = Modifier.fillMaxSize(),
             contentWindowInsets = WindowInsets.safeDrawing,
             topBar = {
-                if (currentRoute != ROUTE_APPS) {
+                if (currentRoute != ROUTE_APPS && currentRoute != ROUTE_PRIVACY) {
                     CenterAlignedTopAppBar(
                         title = {
                             Text(
@@ -497,6 +513,48 @@ fun NetSwitchRootScreen(
                                 onDismissBanner = viewModel::clearBannerMessage,
                                 onSelectProfileScope = viewModel::selectProfileScope,
                                 onOpenSecureFolder = viewModel::openSecureFolderApp,
+                            )
+                        }
+                        composable(ROUTE_PRIVACY) {
+                            PrivacySuiteScreen(
+                                uiState = privacyUiState,
+                                securityState = securityState,
+                                isVpnRunning = uiState.vpnState.isRunning,
+                                onSelectTab = privacyViewModel::selectTab,
+                                onToggleVpn = requestStartOrToggleVpn,
+                                onFirewallLockClick = {
+                                    when {
+                                        !securityState.hasFirewallPassword -> viewModel.openManagePasswordDialog()
+                                        securityState.isFirewallLocked -> viewModel.openUnlockDialog()
+                                        else -> viewModel.lockFirewallNow()
+                                    }
+                                },
+                                onOpenFirewallTab = { navigateTo(ROUTE_APPS) },
+                                onSetTorEnabled = { enabled ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setTorEnabled(enabled)
+                                    }
+                                },
+                                onSetDnsEnabled = { enabled ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setDnsEnabled(enabled)
+                                    }
+                                },
+                                onSetI2pEnabled = { enabled ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setI2pEnabled(enabled)
+                                    }
+                                },
+                                onSelectDnsProvider = privacyViewModel::selectDnsProvider,
+                                onSaveCustomDohUrl = privacyViewModel::saveCustomDohUrl,
+                                onTestDohResolver = privacyViewModel::testDohResolver,
+                                onSaveTorEndpoint = privacyViewModel::saveTorEndpoint,
+                                onProbeTorProxy = privacyViewModel::probeTorProxy,
+                                onOpenOrGetTorApp = privacyViewModel::openOrGetTorApp,
+                                onSaveI2pEndpoint = privacyViewModel::saveI2pEndpoint,
+                                onProbeI2pProxy = privacyViewModel::probeI2pProxy,
+                                onOpenOrGetI2pApp = privacyViewModel::openOrGetI2pApp,
+                                onDismissMessage = privacyViewModel::clearMessage,
                             )
                         }
                         composable(ROUTE_PROFILES) {

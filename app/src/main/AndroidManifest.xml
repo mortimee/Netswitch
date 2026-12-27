@@ -32,6 +32,10 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
+        <package android:name="org.torproject.android" />
+        <package android:name="org.purplei2p.i2pd" />
+        <package android:name="net.i2p.android" />
+        <package android:name="net.i2p.android.router" />
     </queries>
 
     <application
