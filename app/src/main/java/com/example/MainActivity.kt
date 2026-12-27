@@ -545,6 +545,19 @@ fun NetSwitchRootScreen(
                                         privacyViewModel.setI2pEnabled(enabled)
                                     }
                                 },
+                                onSetDnsStrictMode = { enabled ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setDnsStrictMode(enabled)
+                                    }
+                                },
+                                onSetProxyStrictMode = { enabled ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setProxyStrictMode(enabled)
+                                    }
+                                },
+                                onAddBlockedDomain = privacyViewModel::addBlockedDomain,
+                                onRemoveBlockedDomain = privacyViewModel::removeBlockedDomain,
+                                onAddPresetDomains = privacyViewModel::addPresetBlockedDomains,
                                 onSelectDnsProvider = privacyViewModel::selectDnsProvider,
                                 onSaveCustomDohUrl = privacyViewModel::saveCustomDohUrl,
                                 onTestDohResolver = privacyViewModel::testDohResolver,

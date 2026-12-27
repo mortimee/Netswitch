@@ -3,13 +3,19 @@ package com.example
 import com.example.data.AppRuleEntity
 import com.example.data.DeviceNetworkState
 import com.example.data.NetworkMode
+import com.example.data.RulesBackupManager
+import com.example.data.RulesBackupPayload
+import com.example.data.RulesBackupPrivacySettings
 import com.example.privacy.DohDnsResolver
+import com.example.privacy.DomainBlocklistMatcher
+import com.example.privacy.PrivacyStatusManager
 import com.example.privacy.PrivacyValidators
 import com.example.privacy.Socks5ProxyClient
 import com.example.vpn.CaptureDisposition
 import com.example.vpn.VpnStatusManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -151,5 +157,98 @@ class PrivacyEngineTest {
         assertEquals(CaptureDisposition.BLOCK_OFFLINE, captured["com.example.blocked"]?.disposition)
         assertEquals(CaptureDisposition.FORWARD_DEFAULT, captured["com.example.browser"]?.disposition)
         assertNull(captured["com.example.bypass"])
+    }
+
+    @Test
+    fun normalizeDomain_handlesWildcardsAndRejectsInvalidInputs() {
+        assertEquals("doubleclick.net", PrivacyValidators.normalizeDomain("DoubleClick.NET."))
+        assertEquals("tracker.example.com", PrivacyValidators.normalizeDomain(" *.tracker.example.com "))
+        assertNull(PrivacyValidators.normalizeDomain(""))
+        assertNull(PrivacyValidators.normalizeDomain("localhost"))
+        assertNull(PrivacyValidators.normalizeDomain("1.2.3.4"))
+        assertNull(PrivacyValidators.normalizeDomain("bad domain.com"))
+    }
+
+    @Test
+    fun domainBlocklistMatcher_matchesExactAndSubdomainsOnly() {
+        val matcher = DomainBlocklistMatcher(listOf("doubleclick.net", "*.analytics.samsung.com"))
+        assertEquals(2, matcher.size)
+        assertTrue(matcher.isBlocked("doubleclick.net"))
+        assertTrue(matcher.isBlocked("ad.doubleclick.net."))
+        assertTrue(matcher.isBlocked("sub.analytics.samsung.com"))
+        assertFalse(matcher.isBlocked("mydoubleclick.net"))
+        assertFalse(matcher.isBlocked("samsung.com"))
+    }
+
+    @Test
+    fun dohExtractDomain_andBuildErrorResponse_preserveTxIdAndQuestion() {
+        val query = DohDnsResolver.buildTestQuery("Stats.DoubleClick.NET", txId = 0x42AF)
+        assertEquals("stats.doubleclick.net", DohDnsResolver.extractQueriedDomain(query))
+
+        val nx = DohDnsResolver.buildErrorResponse(query, DohDnsResolver.RCODE_NXDOMAIN)
+        assertNotNull(nx)
+        assertEquals(query.size, nx!!.size)
+        assertEquals(0x42, nx[0].toInt() and 0xFF)
+        assertEquals(0xAF, nx[1].toInt() and 0xFF)
+        assertEquals(0x81, nx[2].toInt() and 0xFF) // QR=1, RD=1
+        assertEquals(DohDnsResolver.RCODE_NXDOMAIN, DohDnsResolver.parseDnsResponseSummary(nx).rcode)
+        assertEquals(0, DohDnsResolver.parseDnsResponseSummary(nx).answerCount)
+
+        val sf = DohDnsResolver.buildErrorResponse(query, DohDnsResolver.RCODE_SERVFAIL)
+        assertNotNull(sf)
+        assertEquals(DohDnsResolver.RCODE_SERVFAIL, DohDnsResolver.parseDnsResponseSummary(sf!!).rcode)
+    }
+
+    @Test
+    fun dohResolver_returnsInstantNxdomainForBlockedDomainWithoutNetwork() {
+        val beforeBlocked = PrivacyStatusManager.state.value.dnsBlockedCount
+        val resolver = DohDnsResolver(
+            dohUrlProvider = { "https://invalid.local/dns-query" },
+            domainBlocklistMatcher = DomainBlocklistMatcher(listOf("doubleclick.net")),
+        )
+        val blockedQuery = DohDnsResolver.buildTestQuery("pixel.doubleclick.net", txId = 0x9988)
+        val reply = resolver.resolve(blockedQuery)
+        assertNotNull(reply)
+        assertEquals(0x99, reply!![0].toInt() and 0xFF)
+        assertEquals(0x88, reply[1].toInt() and 0xFF)
+        assertEquals(DohDnsResolver.RCODE_NXDOMAIN, DohDnsResolver.parseDnsResponseSummary(reply).rcode)
+        assertEquals(beforeBlocked + 1L, PrivacyStatusManager.state.value.dnsBlockedCount)
+    }
+
+    @Test
+    fun rulesBackup_roundTripsPrivacySettingsAndStaysBackwardCompatible() {
+        val payload = RulesBackupPayload(
+            exportedAtMs = 1_700_000_000_000L,
+            privacy = RulesBackupPrivacySettings(
+                torEnabled = true,
+                dnsEnabled = true,
+                i2pEnabled = false,
+                dnsProviderId = "quad9",
+                customDohUrl = "https://dns.example.org/dns-query",
+                dnsStrictMode = true,
+                proxyStrictMode = true,
+                blockedDomains = listOf(" DoubleClick.net ", "analytics.samsung.com", "doubleclick.net"),
+                torHost = "127.0.0.1",
+                torPort = 9050,
+                i2pHost = "127.0.0.1",
+                i2pPort = 4447,
+            ),
+        )
+        val encoded = RulesBackupManager.encode(payload)
+        val decoded = RulesBackupManager.decode(encoded).getOrThrow()
+        assertNotNull(decoded.privacy)
+        val p = decoded.privacy!!
+        assertTrue(p.torEnabled)
+        assertTrue(p.dnsEnabled)
+        assertFalse(p.i2pEnabled)
+        assertEquals("quad9", p.dnsProviderId)
+        assertEquals("https://dns.example.org/dns-query", p.customDohUrl)
+        assertTrue(p.dnsStrictMode)
+        assertTrue(p.proxyStrictMode)
+        assertEquals(listOf("analytics.samsung.com", "doubleclick.net"), p.blockedDomains)
+
+        val legacyEncoded = RulesBackupManager.encode(RulesBackupPayload(exportedAtMs = 1_700_000_000_000L, privacy = null))
+        val legacyDecoded = RulesBackupManager.decode(legacyEncoded).getOrThrow()
+        assertNull(legacyDecoded.privacy)
     }
 }

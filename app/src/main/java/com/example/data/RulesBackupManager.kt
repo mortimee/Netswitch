@@ -14,6 +14,21 @@ data class RulesBackupSettings(
     val autoBlockNewAppsEnabled: Boolean = true,
 )
 
+data class RulesBackupPrivacySettings(
+    val torEnabled: Boolean = false,
+    val dnsEnabled: Boolean = false,
+    val i2pEnabled: Boolean = false,
+    val dnsProviderId: String = "cloudflare",
+    val customDohUrl: String = "",
+    val dnsStrictMode: Boolean = false,
+    val proxyStrictMode: Boolean = false,
+    val blockedDomains: List<String> = emptyList(),
+    val torHost: String = "127.0.0.1",
+    val torPort: Int = 9050,
+    val i2pHost: String = "127.0.0.1",
+    val i2pPort: Int = 4447,
+)
+
 data class RulesBackupPayload(
     val version: Int = RulesBackupManager.CURRENT_VERSION,
     val exportedAtMs: Long = System.currentTimeMillis(),
@@ -21,6 +36,7 @@ data class RulesBackupPayload(
     val customHardBlockedPackages: List<String> = emptyList(),
     val blockedIpEntries: List<String> = emptyList(),
     val rules: List<AppRuleEntity> = emptyList(),
+    val privacy: RulesBackupPrivacySettings? = null,
 )
 
 /**
@@ -110,7 +126,41 @@ object RulesBackupManager {
             }
             sb.append("  ")
         }
-        sb.append("]\n")
+        sb.append("]")
+        val p = payload.privacy
+        if (p != null) {
+            sb.append(",\n  \"privacy\": {\n")
+            sb.append("    \"torEnabled\": ").append(p.torEnabled).append(",\n")
+            sb.append("    \"dnsEnabled\": ").append(p.dnsEnabled).append(",\n")
+            sb.append("    \"i2pEnabled\": ").append(p.i2pEnabled).append(",\n")
+            sb.append("    \"dnsProviderId\": \"").append(escapeJson(p.dnsProviderId)).append("\",\n")
+            sb.append("    \"customDohUrl\": \"").append(escapeJson(p.customDohUrl)).append("\",\n")
+            sb.append("    \"dnsStrictMode\": ").append(p.dnsStrictMode).append(",\n")
+            sb.append("    \"proxyStrictMode\": ").append(p.proxyStrictMode).append(",\n")
+            sb.append("    \"torHost\": \"").append(escapeJson(p.torHost)).append("\",\n")
+            sb.append("    \"torPort\": ").append(p.torPort).append(",\n")
+            sb.append("    \"i2pHost\": \"").append(escapeJson(p.i2pHost)).append("\",\n")
+            sb.append("    \"i2pPort\": ").append(p.i2pPort).append(",\n")
+            val uniqueDomains = p.blockedDomains
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .sorted()
+            sb.append("    \"blockedDomains\": [")
+            if (uniqueDomains.isNotEmpty()) {
+                sb.append("\n")
+                uniqueDomains.forEachIndexed { idx, domain ->
+                    sb.append("      \"").append(escapeJson(domain)).append("\"")
+                    if (idx < uniqueDomains.lastIndex) sb.append(",")
+                    sb.append("\n")
+                }
+                sb.append("    ")
+            }
+            sb.append("]\n")
+            sb.append("  }\n")
+        } else {
+            sb.append("\n")
+        }
         sb.append("}\n")
         return sb.toString()
     }
@@ -197,6 +247,28 @@ object RulesBackupManager {
             )
         }
 
+        @Suppress("UNCHECKED_CAST")
+        val privacyObj = root["privacy"] as? Map<String, Any?>
+        val privacy = privacyObj?.let { p ->
+            val domainsRaw = p["blockedDomains"] as? List<*> ?: emptyList<Any?>()
+            RulesBackupPrivacySettings(
+                torEnabled = p["torEnabled"] as? Boolean ?: false,
+                dnsEnabled = p["dnsEnabled"] as? Boolean ?: false,
+                i2pEnabled = p["i2pEnabled"] as? Boolean ?: false,
+                dnsProviderId = (p["dnsProviderId"] as? String)?.ifBlank { "cloudflare" } ?: "cloudflare",
+                customDohUrl = (p["customDohUrl"] as? String).orEmpty(),
+                dnsStrictMode = p["dnsStrictMode"] as? Boolean ?: false,
+                proxyStrictMode = p["proxyStrictMode"] as? Boolean ?: false,
+                blockedDomains = domainsRaw
+                    .mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf(String::isNotEmpty) }
+                    .distinct(),
+                torHost = (p["torHost"] as? String)?.takeIf { it.isNotBlank() } ?: "127.0.0.1",
+                torPort = ((p["torPort"] as? Number)?.toInt() ?: 9050).coerceIn(1, 65535),
+                i2pHost = (p["i2pHost"] as? String)?.takeIf { it.isNotBlank() } ?: "127.0.0.1",
+                i2pPort = ((p["i2pPort"] as? Number)?.toInt() ?: 4447).coerceIn(1, 65535),
+            )
+        }
+
         RulesBackupPayload(
             version = version,
             exportedAtMs = exportedAtMs,
@@ -204,6 +276,7 @@ object RulesBackupManager {
             customHardBlockedPackages = customPackages,
             blockedIpEntries = blockedIps,
             rules = rules,
+            privacy = privacy,
         )
     }
 

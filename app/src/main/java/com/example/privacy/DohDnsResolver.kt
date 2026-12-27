@@ -22,6 +22,7 @@ data class DohTestResult(
 class DohDnsResolver(
     private val dohUrlProvider: () -> String,
     private val activeNetworkProvider: () -> Network? = { null },
+    private val domainBlocklistMatcher: DomainBlocklistMatcher = DomainBlocklistMatcher(emptyList()),
     private val connectTimeoutMs: Int = DEFAULT_TIMEOUT_MS,
     private val readTimeoutMs: Int = DEFAULT_TIMEOUT_MS,
 ) {
@@ -34,6 +35,16 @@ class DohDnsResolver(
 
     fun resolve(queryPacket: ByteArray): ByteArray? {
         if (queryPacket.size < DNS_HEADER_SIZE) return null
+
+        // Block matching domains immediately with NXDOMAIN before touching cache or network
+        if (!domainBlocklistMatcher.isEmpty) {
+            val domain = extractQueriedDomain(queryPacket)
+            if (domainBlocklistMatcher.isBlocked(domain)) {
+                PrivacyStatusManager.recordDnsBlocked()
+                return buildErrorResponse(queryPacket, RCODE_NXDOMAIN)
+            }
+        }
+
         val urlString = dohUrlProvider().trim()
         if (PrivacyValidators.validateDohUrl(urlString) != null) return null
 
@@ -175,6 +186,8 @@ class DohDnsResolver(
 
     companion object {
         const val DNS_PORT = 53
+        const val RCODE_SERVFAIL = 2
+        const val RCODE_NXDOMAIN = 3
         private const val DOH_MEDIA_TYPE = "application/dns-message"
         private const val DNS_HEADER_SIZE = 12
         private const val MAX_DNS_RESPONSE_BYTES = 4096
@@ -216,6 +229,55 @@ class DohDnsResolver(
             out.write(0x00)
             out.write(0x01)
             return out.toByteArray()
+        }
+
+        fun extractQueriedDomain(queryPacket: ByteArray): String? {
+            if (queryPacket.size < DNS_HEADER_SIZE + 5) return null
+            val qdCount = ((queryPacket[4].toInt() and 0xFF) shl 8) or (queryPacket[5].toInt() and 0xFF)
+            if (qdCount < 1) return null
+            var offset = DNS_HEADER_SIZE
+            val labels = ArrayList<String>(4)
+            var jumps = 0
+            while (offset < queryPacket.size && jumps < 64) {
+                val len = queryPacket[offset].toInt() and 0xFF
+                if (len == 0) {
+                    return if (labels.isEmpty()) null else labels.joinToString(".")
+                }
+                if ((len and 0xC0) == 0xC0) {
+                    if (offset + 1 >= queryPacket.size) return null
+                    offset = ((len and 0x3F) shl 8) or (queryPacket[offset + 1].toInt() and 0xFF)
+                    jumps++
+                    continue
+                }
+                if (offset + 1 + len > queryPacket.size) return null
+                labels.add(String(queryPacket, offset + 1, len, Charsets.US_ASCII).lowercase(Locale.US))
+                offset += 1 + len
+                jumps++
+            }
+            return null
+        }
+
+        /**
+         * Builds an RFC 1035 DNS error response (e.g. NXDOMAIN=3 or SERVFAIL=2) preserving the
+         * transaction ID and question section so clients fail immediately without hanging.
+         */
+        fun buildErrorResponse(queryPacket: ByteArray, rcode: Int): ByteArray? {
+            if (queryPacket.size < DNS_HEADER_SIZE) return null
+            val qdCount = ((queryPacket[4].toInt() and 0xFF) shl 8) or (queryPacket[5].toInt() and 0xFF)
+            var qEnd = DNS_HEADER_SIZE
+            repeat(qdCount) {
+                qEnd = skipDnsName(queryPacket, qEnd) ?: return null
+                qEnd += 4
+                if (qEnd > queryPacket.size) return null
+            }
+            val resp = queryPacket.copyOfRange(0, qEnd)
+            val rd = queryPacket[2].toInt() and 0x01
+            resp[2] = (0x80 or rd).toByte() // QR=1, preserve RD
+            resp[3] = (0x80 or (rcode and 0x0F)).toByte() // RA=1, RCODE
+            resp[6] = 0; resp[7] = 0 // ANCOUNT = 0
+            resp[8] = 0; resp[9] = 0 // NSCOUNT = 0
+            resp[10] = 0; resp[11] = 0 // ARCOUNT = 0
+            return resp
         }
 
         fun parseDnsResponseSummary(packet: ByteArray): DnsResponseSummary {

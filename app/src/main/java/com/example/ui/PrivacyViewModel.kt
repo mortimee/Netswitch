@@ -50,6 +50,13 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(runtime = rt) }
             }
         }
+        viewModelScope.launch {
+            PrivacyStatusManager.configSyncToken.collect {
+                val latest = EnforcementPrefs.getPrivacyConfig(appContext)
+                _config.value = latest
+                _uiState.update { it.copy(config = latest) }
+            }
+        }
         refreshInstalledCompanionApps()
     }
 
@@ -78,6 +85,40 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
     fun setI2pEnabled(enabled: Boolean) {
         updateConfig { it.copy(i2pEnabled = enabled) }
         if (enabled) probeI2pProxy()
+    }
+
+    fun setDnsStrictMode(enabled: Boolean) {
+        updateConfig { it.copy(dnsStrictMode = enabled) }
+    }
+
+    fun setProxyStrictMode(enabled: Boolean) {
+        updateConfig { it.copy(proxyStrictMode = enabled) }
+    }
+
+    fun addBlockedDomain(rawDomain: String): String? {
+        val normalized = PrivacyValidators.normalizeDomain(rawDomain)
+            ?: return "Enter a valid domain (e.g. ads.example.com or *.tracker.net)."
+        if (normalized in _config.value.blockedDomains) {
+            return "$normalized is already blocked."
+        }
+        updateConfig { it.copy(blockedDomains = it.blockedDomains + normalized) }
+        return null
+    }
+
+    fun removeBlockedDomain(domain: String) {
+        val normalized = domain.trim().lowercase()
+        updateConfig { it.copy(blockedDomains = it.blockedDomains - normalized) }
+    }
+
+    fun addPresetBlockedDomains(label: String, domains: Collection<String>) {
+        val normalized = domains.mapNotNull { PrivacyValidators.normalizeDomain(it) }.toSet()
+        if (normalized.isEmpty()) return
+        val beforeSize = _config.value.blockedDomains.size
+        updateConfig { it.copy(blockedDomains = it.blockedDomains + normalized) }
+        val added = _config.value.blockedDomains.size - beforeSize
+        postMessage(
+            if (added > 0) "Added $added $label domains." else "$label domains are already blocked.",
+        )
     }
 
     fun selectDnsProvider(provider: DnsProvider) {

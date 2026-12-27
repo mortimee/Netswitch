@@ -17,9 +17,14 @@ import com.example.data.NetworkMonitor
 import com.example.data.RoutingPreset
 import com.example.data.RulesBackupManager
 import com.example.data.RulesBackupPayload
+import com.example.data.RulesBackupPrivacySettings
 import com.example.data.RulesBackupSettings
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
+import com.example.privacy.DnsProvider
+import com.example.privacy.PrivacyConfig
+import com.example.privacy.PrivacyStatusManager
+import com.example.privacy.PrivacyValidators
 import java.io.ByteArrayOutputStream
 import com.example.profile.AndroidProfileStatus
 import com.example.profile.CrossProfileAppEntry
@@ -1033,6 +1038,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         customHardBlockedPackages = customHardBlocked,
                         blockedIpEntries = blockedIps,
                         rules = rules,
+                        privacy = EnforcementPrefs.getPrivacyConfig(app).let { p ->
+                            RulesBackupPrivacySettings(
+                                torEnabled = p.torEnabled,
+                                dnsEnabled = p.dnsEnabled,
+                                i2pEnabled = p.i2pEnabled,
+                                dnsProviderId = p.dnsProvider.id,
+                                customDohUrl = p.customDohUrl,
+                                dnsStrictMode = p.dnsStrictMode,
+                                proxyStrictMode = p.proxyStrictMode,
+                                blockedDomains = p.blockedDomains.sorted(),
+                                torHost = p.torHost,
+                                torPort = p.torPort,
+                                i2pHost = p.i2pHost,
+                                i2pPort = p.i2pPort,
+                            )
+                        },
                     )
                     val json = RulesBackupManager.encode(payload)
                     val output = app.contentResolver.openOutputStream(uri, "wt")
@@ -1097,6 +1118,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     EnforcementPrefs.setCustomHardBlockedPackages(app, customSet)
                     EnforcementPrefs.setBlockedIpEntries(app, normalizedIpSet)
+                    payload.privacy?.let { p ->
+                        val cleanedDomains = p.blockedDomains
+                            .mapNotNull { PrivacyValidators.normalizeDomain(it) }
+                            .toSet()
+                        EnforcementPrefs.savePrivacyConfig(
+                            app,
+                            PrivacyConfig(
+                                torEnabled = p.torEnabled,
+                                dnsEnabled = p.dnsEnabled,
+                                i2pEnabled = p.i2pEnabled,
+                                dnsProvider = DnsProvider.fromId(p.dnsProviderId),
+                                customDohUrl = p.customDohUrl,
+                                dnsStrictMode = p.dnsStrictMode,
+                                proxyStrictMode = p.proxyStrictMode,
+                                blockedDomains = cleanedDomains,
+                                torHost = p.torHost,
+                                torPort = p.torPort,
+                                i2pHost = p.i2pHost,
+                                i2pPort = p.i2pPort,
+                            ),
+                        )
+                    }
 
                     val quotaSnap = kgQuotaManager.setDailyLimitBytes(payload.settings.kgAgentDailyLimitBytes)
                     VpnStatusManager.updateKgAgentQuota(quotaSnap)
@@ -1118,10 +1161,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 autoBlockNewAppsFlow.value = payload.settings.autoBlockNewAppsEnabled
                 customHardBlockedFlow.value = customSet
                 blockedIpEntriesFlow.value = normalizedIpSet
+                if (payload.privacy != null) {
+                    PrivacyStatusManager.notifyConfigRestored()
+                }
 
                 AppNetworkVpnService.reloadRulesIfRunning(app)
+                val domainCount = payload.privacy?.blockedDomains?.size ?: 0
+                val privacySuffix = if (payload.privacy != null) " & $domainCount DNS rules" else ""
                 bannerMessageFlow.value =
-                    "Restored ${payload.rules.size} rules, ${customSet.size} hard-blocked apps & ${normalizedIpSet.size} IP rules."
+                    "Restored ${payload.rules.size} rules, ${customSet.size} hard-blocked apps, ${normalizedIpSet.size} IP rules$privacySuffix."
             }
         }
     }

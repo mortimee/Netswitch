@@ -70,6 +70,9 @@ data class PrivacyConfig(
     val i2pEnabled: Boolean = false,
     val dnsProvider: DnsProvider = DnsProvider.CLOUDFLARE,
     val customDohUrl: String = "",
+    val dnsStrictMode: Boolean = false,
+    val proxyStrictMode: Boolean = false,
+    val blockedDomains: Set<String> = emptySet(),
     val torHost: String = DEFAULT_LOCAL_HOST,
     val torPort: Int = DEFAULT_TOR_SOCKS_PORT,
     val i2pHost: String = DEFAULT_LOCAL_HOST,
@@ -92,6 +95,7 @@ data class PrivacyRuntimeState(
     val dnsStatus: ModuleStatus = ModuleStatus.STOPPED,
     val dnsStatusDetail: String = "Stopped",
     val dnsQueriesForwarded: Long = 0L,
+    val dnsBlockedCount: Long = 0L,
     val dnsCacheHits: Long = 0L,
     val dnsErrors: Long = 0L,
     val dnsLastLatencyMs: Long = 0L,
@@ -113,11 +117,19 @@ data class PrivacyRuntimeState(
     val i2pAppInstalled: Boolean = false,
     val i2pAppPackage: String? = null,
     val isProbingI2p: Boolean = false,
+    val proxyKillSwitchDrops: Long = 0L,
 )
 
 object PrivacyStatusManager {
     private val _state = MutableStateFlow(PrivacyRuntimeState())
     val state: StateFlow<PrivacyRuntimeState> = _state.asStateFlow()
+
+    private val _configSyncToken = MutableStateFlow(0L)
+    val configSyncToken: StateFlow<Long> = _configSyncToken.asStateFlow()
+
+    fun notifyConfigRestored() {
+        _configSyncToken.update { it + 1L }
+    }
 
     fun update(transform: (PrivacyRuntimeState) -> PrivacyRuntimeState) {
         _state.update(transform)
@@ -131,6 +143,10 @@ object PrivacyStatusManager {
                 dnsLastLatencyMs = if (cacheHit) it.dnsLastLatencyMs else latencyMs,
             )
         }
+    }
+
+    fun recordDnsBlocked() {
+        _state.update { it.copy(dnsBlockedCount = it.dnsBlockedCount + 1L) }
     }
 
     fun recordDnsError() {
@@ -153,6 +169,10 @@ object PrivacyStatusManager {
         _state.update { it.copy(i2pProxyErrors = it.i2pProxyErrors + 1L) }
     }
 
+    fun recordProxyKillSwitchDrop() {
+        _state.update { it.copy(proxyKillSwitchDrops = it.proxyKillSwitchDrops + 1L) }
+    }
+
     fun markServiceStopped() {
         _state.update {
             it.copy(
@@ -167,7 +187,56 @@ object PrivacyStatusManager {
     }
 }
 
+class DomainBlocklistMatcher(entries: Collection<String>) {
+    private val normalizedDomains: Set<String> = entries
+        .mapNotNull { PrivacyValidators.normalizeDomain(it) }
+        .toHashSet()
+
+    val isEmpty: Boolean
+        get() = normalizedDomains.isEmpty()
+
+    val size: Int
+        get() = normalizedDomains.size
+
+    fun isBlocked(rawDomain: String?): Boolean {
+        if (normalizedDomains.isEmpty() || rawDomain.isNullOrBlank()) return false
+        var candidate = rawDomain.trim().trimEnd('.').lowercase()
+        if (candidate.isEmpty()) return false
+        while (true) {
+            if (candidate in normalizedDomains) return true
+            val dotIdx = candidate.indexOf('.')
+            if (dotIdx < 0 || dotIdx == candidate.lastIndex) return false
+            candidate = candidate.substring(dotIdx + 1)
+        }
+    }
+}
+
+object DomainBlocklistPresets {
+    val SAMSUNG_TELEMETRY = listOf(
+        "metrics.samsung.com",
+        "analytics.samsung.com",
+        "diagmon-serviceapi.samsungcloud.com",
+        "dc.samsungcloud.com",
+    )
+
+    val AD_NETWORKS = listOf(
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "app-measurement.com",
+    )
+
+    val SOCIAL_TRACKERS = listOf(
+        "graph.facebook.com",
+        "analytics.tiktok.com",
+        "ads-api.twitter.com",
+    )
+}
+
 object PrivacyValidators {
+    private val DOMAIN_LABEL_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
     fun validateDohUrl(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return "Enter a valid HTTPS DoH URL (e.g. https://1.1.1.1/dns-query)."
@@ -181,6 +250,19 @@ object PrivacyValidators {
             return "DoH URL must include a valid hostname."
         }
         return null
+    }
+
+    fun normalizeDomain(raw: String): String? {
+        var cleaned = raw.trim().lowercase()
+        if (cleaned.isEmpty()) return null
+        if (cleaned.startsWith("*.")) cleaned = cleaned.removePrefix("*.")
+        cleaned = cleaned.trimEnd('.')
+        if (cleaned.length > 253 || !cleaned.contains('.')) return null
+        val labels = cleaned.split('.')
+        if (labels.any { it.isEmpty() || !DOMAIN_LABEL_REGEX.matches(it) }) return null
+        // Reject raw IPv4 strings (users should add those to the IP/CIDR blocklist)
+        if (labels.all { label -> label.all { it.isDigit() } }) return null
+        return cleaned
     }
 
     fun validateProxyEndpoint(hostRaw: String, portRaw: String): Pair<String, Int>? {

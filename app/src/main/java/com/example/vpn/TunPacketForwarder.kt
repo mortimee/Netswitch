@@ -55,7 +55,9 @@ class TunPacketForwarder(
     private val isOnlineProvider: () -> Boolean = { true },
     private val ipBlocklistMatcher: IpBlocklistMatcher = IpBlocklistMatcher(emptyList()),
     private val dohDnsResolver: DohDnsResolver? = null,
+    private val dnsStrictMode: Boolean = false,
     private val socksProxyProvider: (() -> SocksProxyTarget?)? = null,
+    private val isProxyKillSwitchBlocking: () -> Boolean = { false },
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -430,10 +432,17 @@ class TunPacketForwarder(
             val payload = IpPacketParser.copyPayload(rawBuffer, packet)
             if (payload.isEmpty()) return
 
-            // Intercept UDP port 53 queries via real encrypted DNS-over-HTTPS when enabled
+            // Intercept UDP port 53 queries via real encrypted DNS-over-HTTPS ONLY for apps allowed internet access
+            val internetAllowed = target.disposition == CaptureDisposition.FORWARD_DEFAULT ||
+                target.disposition == CaptureDisposition.BLOCK_LAN_ONLY
             val resolver = dohDnsResolver
             val executor = dohExecutor
-            if (packet.dstPort == DohDnsResolver.DNS_PORT && resolver != null && executor != null && network == null) {
+            if (packet.dstPort == DohDnsResolver.DNS_PORT &&
+                resolver != null &&
+                executor != null &&
+                network == null &&
+                internetAllowed
+            ) {
                 val srcIpCopy = packet.srcIpBytes.copyOf()
                 val dstIpCopy = packet.dstIpBytes.copyOf()
                 val srcPort = packet.srcPort
@@ -453,8 +462,24 @@ class TunPacketForwarder(
                             )
                             writeToTun(tunOut, respPkt)
                         } else if (running.get()) {
-                            // Safe fallback to normal UDP if DoH endpoint temporarily unreachable
-                            forwardRawUdpPayload(key, packet, payload, target, null, eventAction, logEvent)
+                            if (dnsStrictMode) {
+                                // Fail-closed: never leak plaintext UDP DNS when Strict DoH is active
+                                val servFail = DohDnsResolver.buildErrorResponse(payload, DohDnsResolver.RCODE_SERVFAIL)
+                                if (servFail != null) {
+                                    val errPkt = IpPacketParser.buildUdpResponse(
+                                        srcIp = dstIpCopy,
+                                        dstIp = srcIpCopy,
+                                        srcPort = dstPort,
+                                        dstPort = srcPort,
+                                        payload = servFail,
+                                        payloadLength = servFail.size,
+                                    )
+                                    writeToTun(tunOut, errPkt)
+                                }
+                            } else {
+                                // Safe fallback to normal UDP if DoH endpoint temporarily unreachable
+                                forwardRawUdpPayload(key, packet, payload, target, null, eventAction, logEvent)
+                            }
                         }
                     }
                 }.isSuccess
@@ -464,7 +489,14 @@ class TunPacketForwarder(
             forwardRawUdpPayload(key, packet, payload, target, network, eventAction, logEvent)
         } else if (packet.protocol == IpPacketParser.PROTO_TCP) {
             val isLan = IpPacketParser.isLanAddress(packet.dstIpBytes)
-            val proxyTarget = if (network == null && !isLan) socksProxyProvider?.invoke() else null
+            val internetAllowed = target.disposition == CaptureDisposition.FORWARD_DEFAULT ||
+                target.disposition == CaptureDisposition.BLOCK_LAN_ONLY
+            val proxyTarget = if (network == null && !isLan && internetAllowed) socksProxyProvider?.invoke() else null
+            if (network == null && !isLan && internetAllowed && proxyTarget == null && isProxyKillSwitchBlocking()) {
+                PrivacyStatusManager.recordProxyKillSwitchDrop()
+                writeToTun(tunOut, IpPacketParser.buildTcpRstReply(packet))
+                return
+            }
             if (proxiedTcpSessions.containsKey(key) || (proxyTarget != null && (packet.tcpFlags and IpPacketParser.TCP_SYN) != 0 && (packet.tcpFlags and IpPacketParser.TCP_ACK) == 0)) {
                 handleProxiedTcpPacket(rawBuffer, packet, key, proxyTarget, tunOut)
                 return

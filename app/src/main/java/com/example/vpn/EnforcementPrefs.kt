@@ -37,6 +37,9 @@ object EnforcementPrefs {
     private const val KEY_PRIVACY_I2P_ENABLED = "privacy_i2p_enabled"
     private const val KEY_PRIVACY_DNS_PROVIDER = "privacy_dns_provider"
     private const val KEY_PRIVACY_CUSTOM_DOH_URL = "privacy_custom_doh_url"
+    private const val KEY_PRIVACY_DNS_STRICT = "privacy_dns_strict_mode"
+    private const val KEY_PRIVACY_PROXY_STRICT = "privacy_proxy_strict_mode"
+    private const val KEY_PRIVACY_BLOCKED_DOMAINS = "privacy_blocked_domains"
     private const val KEY_PRIVACY_TOR_HOST = "privacy_tor_host"
     private const val KEY_PRIVACY_TOR_PORT = "privacy_tor_port"
     private const val KEY_PRIVACY_I2P_HOST = "privacy_i2p_host"
@@ -182,12 +185,16 @@ object EnforcementPrefs {
 
     fun getPrivacyConfig(context: Context): PrivacyConfig {
         val p = prefs(context)
+        val rawDomains = p.getStringSet(KEY_PRIVACY_BLOCKED_DOMAINS, emptySet()).orEmpty()
         return PrivacyConfig(
             torEnabled = p.getBoolean(KEY_PRIVACY_TOR_ENABLED, false),
             dnsEnabled = p.getBoolean(KEY_PRIVACY_DNS_ENABLED, false),
             i2pEnabled = p.getBoolean(KEY_PRIVACY_I2P_ENABLED, false),
             dnsProvider = DnsProvider.fromId(p.getString(KEY_PRIVACY_DNS_PROVIDER, null)),
             customDohUrl = p.getString(KEY_PRIVACY_CUSTOM_DOH_URL, "").orEmpty(),
+            dnsStrictMode = p.getBoolean(KEY_PRIVACY_DNS_STRICT, false),
+            proxyStrictMode = p.getBoolean(KEY_PRIVACY_PROXY_STRICT, false),
+            blockedDomains = rawDomains.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toSet(),
             torHost = p.getString(KEY_PRIVACY_TOR_HOST, PrivacyConfig.DEFAULT_LOCAL_HOST)
                 ?.takeIf { it.isNotBlank() } ?: PrivacyConfig.DEFAULT_LOCAL_HOST,
             torPort = p.getInt(KEY_PRIVACY_TOR_PORT, PrivacyConfig.DEFAULT_TOR_SOCKS_PORT)
@@ -200,12 +207,18 @@ object EnforcementPrefs {
     }
 
     fun savePrivacyConfig(context: Context, config: PrivacyConfig) {
+        val cleanedDomains = config.blockedDomains
+            .mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }
+            .toHashSet()
         prefs(context).edit()
             .putBoolean(KEY_PRIVACY_TOR_ENABLED, config.torEnabled)
             .putBoolean(KEY_PRIVACY_DNS_ENABLED, config.dnsEnabled)
             .putBoolean(KEY_PRIVACY_I2P_ENABLED, config.i2pEnabled)
             .putString(KEY_PRIVACY_DNS_PROVIDER, config.dnsProvider.id)
             .putString(KEY_PRIVACY_CUSTOM_DOH_URL, config.customDohUrl.trim())
+            .putBoolean(KEY_PRIVACY_DNS_STRICT, config.dnsStrictMode)
+            .putBoolean(KEY_PRIVACY_PROXY_STRICT, config.proxyStrictMode)
+            .putStringSet(KEY_PRIVACY_BLOCKED_DOMAINS, cleanedDomains)
             .putString(KEY_PRIVACY_TOR_HOST, config.torHost.trim().ifEmpty { PrivacyConfig.DEFAULT_LOCAL_HOST })
             .putInt(KEY_PRIVACY_TOR_PORT, config.torPort.coerceIn(1, 65535))
             .putString(KEY_PRIVACY_I2P_HOST, config.i2pHost.trim().ifEmpty { PrivacyConfig.DEFAULT_LOCAL_HOST })

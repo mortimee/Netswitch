@@ -31,6 +31,7 @@ import com.example.data.NetworkMonitor
 import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
 import com.example.privacy.DohDnsResolver
+import com.example.privacy.DomainBlocklistMatcher
 import com.example.privacy.ModuleStatus
 import com.example.privacy.PrivacyConfig
 import com.example.privacy.PrivacyStatusManager
@@ -362,6 +363,9 @@ class AppNetworkVpnService : VpnService() {
             append(panicFreezeActive).append('|')
             append(screenOffActive).append('|')
             append(privacyConfig.dnsEnabled).append('|')
+            append(privacyConfig.dnsStrictMode).append('|')
+            append(privacyConfig.proxyStrictMode).append('|')
+            append(privacyConfig.blockedDomains.sorted().joinToString(",")).append('|')
             append(privacyConfig.activeDohUrl).append('|')
             append(privacyConfig.torEnabled).append('|')
             append(privacyConfig.torHost).append(':').append(privacyConfig.torPort).append('|')
@@ -431,7 +435,8 @@ class AppNetworkVpnService : VpnService() {
         tunInterface = established
         VpnStatusManager.updateServiceRunning(running = true, error = null)
         applyUnderlyingNetworks(netState)
-        val dohResolver = if (validDohUrl) {
+        val domainMatcher = DomainBlocklistMatcher(privacyConfig.blockedDomains)
+        val dohResolver = if (validDohUrl || (privacyConfig.dnsEnabled && !domainMatcher.isEmpty)) {
             DohDnsResolver(
                 dohUrlProvider = { EnforcementPrefs.getPrivacyConfig(this@AppNetworkVpnService).activeDohUrl },
                 activeNetworkProvider = {
@@ -442,6 +447,7 @@ class AppNetworkVpnService : VpnService() {
                         ns.wifiNetworkHandle ?: ns.cellularNetworkHandle
                     }
                 },
+                domainBlocklistMatcher = domainMatcher,
             )
         } else {
             null
@@ -456,6 +462,9 @@ class AppNetworkVpnService : VpnService() {
             }
         } else {
             null
+        }
+        val killSwitchProvider: () -> Boolean = {
+            privacyConfig.proxyStrictMode && (privacyConfig.torEnabled || privacyConfig.i2pEnabled)
         }
 
         val newForwarder = TunPacketForwarder(
@@ -490,7 +499,9 @@ class AppNetworkVpnService : VpnService() {
             isOnlineProvider = { networkMonitor.state.value.isOnline },
             ipBlocklistMatcher = ipMatcher,
             dohDnsResolver = dohResolver,
+            dnsStrictMode = privacyConfig.dnsStrictMode,
             socksProxyProvider = proxyProvider,
+            isProxyKillSwitchBlocking = killSwitchProvider,
         )
         forwarder = newForwarder
         newForwarder.start()

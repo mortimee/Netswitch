@@ -857,7 +857,7 @@ private fun BackupRestoreCard(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Includes all per-app rules, hard-blocked apps, IP/CIDR rules, whitelist mode, system mobile-data guard, screen-off lockdown, auto-block new apps, boot auto-resume, and daily KG limit. Passwords are excluded.",
+                text = "Includes all per-app rules, hard-blocked apps, IP/CIDR rules, DNS/Tor/I2P settings, blocked domains, whitelist mode, system mobile-data guard, screen-off lockdown, auto-block new apps, boot auto-resume, and daily KG limit. Passwords are excluded.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

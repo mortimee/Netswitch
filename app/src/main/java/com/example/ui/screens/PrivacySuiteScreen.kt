@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +25,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Hub
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.VpnLock
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -70,6 +75,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.privacy.DnsProvider
+import com.example.privacy.DomainBlocklistPresets
 import com.example.privacy.ModuleStatus
 import com.example.privacy.PrivacyConfig
 import com.example.privacy.PrivacyRuntimeState
@@ -90,6 +96,11 @@ fun PrivacySuiteScreen(
     onSetTorEnabled: (Boolean) -> Unit,
     onSetDnsEnabled: (Boolean) -> Unit,
     onSetI2pEnabled: (Boolean) -> Unit,
+    onSetDnsStrictMode: (Boolean) -> Unit,
+    onSetProxyStrictMode: (Boolean) -> Unit,
+    onAddBlockedDomain: (String) -> String?,
+    onRemoveBlockedDomain: (String) -> Unit,
+    onAddPresetDomains: (String, Collection<String>) -> Unit,
     onSelectDnsProvider: (DnsProvider) -> Unit,
     onSaveCustomDohUrl: (String) -> String?,
     onTestDohResolver: () -> Unit,
@@ -259,6 +270,10 @@ fun PrivacySuiteScreen(
                     config = uiState.config,
                     runtime = uiState.runtime,
                     onSetDnsEnabled = onSetDnsEnabled,
+                    onSetDnsStrictMode = onSetDnsStrictMode,
+                    onAddBlockedDomain = onAddBlockedDomain,
+                    onRemoveBlockedDomain = onRemoveBlockedDomain,
+                    onAddPresetDomains = onAddPresetDomains,
                     onSelectDnsProvider = onSelectDnsProvider,
                     onSaveCustomDohUrl = onSaveCustomDohUrl,
                     onTestDohResolver = onTestDohResolver,
@@ -267,6 +282,7 @@ fun PrivacySuiteScreen(
                     title = "Hide IP with TOR",
                     description = "Routes non-LAN TCP connections through a real local Tor SOCKS5 proxy (such as Orbot or a tor daemon). This app never simulates Tor connectivity.",
                     enabled = uiState.config.torEnabled,
+                    proxyStrictMode = uiState.config.proxyStrictMode,
                     host = uiState.config.torHost,
                     port = uiState.config.torPort,
                     status = uiState.runtime.torStatus,
@@ -277,11 +293,13 @@ fun PrivacySuiteScreen(
                     installActionLabel = if (uiState.runtime.torAppInstalled) "Open / Start Orbot" else "Get Orbot",
                     proxiedConnections = uiState.runtime.torProxiedConnections,
                     proxyErrors = uiState.runtime.torProxyErrors,
+                    killSwitchDrops = uiState.runtime.proxyKillSwitchDrops,
                     latencyMs = uiState.runtime.torLastLatencyMs,
                     isProbing = uiState.runtime.isProbingTor,
                     testTagPrefix = "tor",
                     icon = Icons.Default.VpnLock,
                     onToggleEnabled = onSetTorEnabled,
+                    onToggleStrictMode = onSetProxyStrictMode,
                     onSaveEndpoint = onSaveTorEndpoint,
                     onProbe = onProbeTorProxy,
                     onOpenOrGetApp = onOpenOrGetTorApp,
@@ -290,6 +308,7 @@ fun PrivacySuiteScreen(
                     title = "Purple I2P Network",
                     description = "Routes non-LAN TCP connections through a real local Purple I2P / i2pd SOCKS5 proxy (default 127.0.0.1:4447). Never fakes I2P routing.",
                     enabled = uiState.config.i2pEnabled,
+                    proxyStrictMode = uiState.config.proxyStrictMode,
                     host = uiState.config.i2pHost,
                     port = uiState.config.i2pPort,
                     status = uiState.runtime.i2pStatus,
@@ -300,11 +319,13 @@ fun PrivacySuiteScreen(
                     installActionLabel = if (uiState.runtime.i2pAppInstalled) "Open Purple I2P" else "Get Purple I2P",
                     proxiedConnections = uiState.runtime.i2pProxiedConnections,
                     proxyErrors = uiState.runtime.i2pProxyErrors,
+                    killSwitchDrops = uiState.runtime.proxyKillSwitchDrops,
                     latencyMs = uiState.runtime.i2pLastLatencyMs,
                     isProbing = uiState.runtime.isProbingI2p,
                     testTagPrefix = "i2p",
                     icon = Icons.Default.Hub,
                     onToggleEnabled = onSetI2pEnabled,
+                    onToggleStrictMode = onSetProxyStrictMode,
                     onSaveEndpoint = onSaveI2pEndpoint,
                     onProbe = onProbeI2pProxy,
                     onOpenOrGetApp = onOpenOrGetI2pApp,
@@ -567,6 +588,10 @@ private fun PrivacyDnsTab(
     config: PrivacyConfig,
     runtime: PrivacyRuntimeState,
     onSetDnsEnabled: (Boolean) -> Unit,
+    onSetDnsStrictMode: (Boolean) -> Unit,
+    onAddBlockedDomain: (String) -> String?,
+    onRemoveBlockedDomain: (String) -> Unit,
+    onAddPresetDomains: (String, Collection<String>) -> Unit,
     onSelectDnsProvider: (DnsProvider) -> Unit,
     onSaveCustomDohUrl: (String) -> String?,
     onTestDohResolver: () -> Unit,
@@ -574,6 +599,11 @@ private fun PrivacyDnsTab(
     val semantic = LocalNetSwitchColors.current
     var customUrlText by remember(config.customDohUrl) { mutableStateOf(config.customDohUrl) }
     var customError by remember { mutableStateOf<String?>(null) }
+    var domainInput by remember { mutableStateOf("") }
+    var domainError by remember { mutableStateOf<String?>(null) }
+    val sortedDomains = remember(config.blockedDomains) {
+        config.blockedDomains.sorted()
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -635,12 +665,39 @@ private fun PrivacyDnsTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         MiniStatChip("Queries", runtime.dnsQueriesForwarded.toString(), Modifier.weight(1f))
+                        MiniStatChip("Blocked", runtime.dnsBlockedCount.toString(), Modifier.weight(1f))
                         MiniStatChip("Cached", runtime.dnsCacheHits.toString(), Modifier.weight(1f))
-                        MiniStatChip("Errors", runtime.dnsErrors.toString(), Modifier.weight(1f))
                         MiniStatChip(
                             "Latency",
                             if (runtime.dnsLastLatencyMs > 0L) "${runtime.dnsLastLatencyMs} ms" else "—",
                             Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Strict Encrypted DNS (Fail-Closed)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Returns SERVFAIL instead of falling back to unencrypted plain UDP DNS if DoH times out.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = config.dnsStrictMode,
+                            onCheckedChange = onSetDnsStrictMode,
+                            modifier = Modifier.testTag("dns_strict_mode_switch"),
                         )
                     }
                     Spacer(modifier = Modifier.height(12.dp))
@@ -753,6 +810,137 @@ private fun PrivacyDnsTab(
                 }
             }
         }
+        item(key = "dns_domain_blocklist") {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.testTag("dns_domain_blocklist_card"),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Domain & Tracker Blocklist (${sortedDomains.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Blocks exact domains and all subdomains locally with instant NXDOMAIN before leaving your device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = false,
+                            onClick = { onAddPresetDomains("Samsung Telemetry", DomainBlocklistPresets.SAMSUNG_TELEMETRY) },
+                            label = { Text("+ Samsung Telemetry") },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("dns_preset_samsung"),
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = { onAddPresetDomains("Ad Networks", DomainBlocklistPresets.AD_NETWORKS) },
+                            label = { Text("+ Ad Networks") },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("dns_preset_ads"),
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = { onAddPresetDomains("Social Trackers", DomainBlocklistPresets.SOCIAL_TRACKERS) },
+                            label = { Text("+ Social Trackers") },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("dns_preset_social"),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = domainInput,
+                            onValueChange = {
+                                domainInput = it
+                                domainError = null
+                            },
+                            label = { Text("Block domain") },
+                            placeholder = { Text("tracker.example.com") },
+                            isError = domainError != null,
+                            supportingText = domainError?.let { msg -> { Text(msg) } },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("dns_block_domain_input"),
+                        )
+                        Button(
+                            onClick = {
+                                val err = onAddBlockedDomain(domainInput)
+                                if (err == null) domainInput = "" else domainError = err
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .height(52.dp)
+                                .testTag("dns_add_domain_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Add blocked domain",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    if (sortedDomains.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        sortedDomains.forEach { domain ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = domain,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(
+                                        onClick = { onRemoveBlockedDomain(domain) },
+                                        modifier = Modifier.testTag("dns_remove_domain_$domain"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove $domain",
+                                            tint = semantic.blockRed,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -761,6 +949,7 @@ private fun PrivacyProxyTab(
     title: String,
     description: String,
     enabled: Boolean,
+    proxyStrictMode: Boolean,
     host: String,
     port: Int,
     status: ModuleStatus,
@@ -771,11 +960,13 @@ private fun PrivacyProxyTab(
     installActionLabel: String,
     proxiedConnections: Long,
     proxyErrors: Long,
+    killSwitchDrops: Long,
     latencyMs: Long,
     isProbing: Boolean,
     testTagPrefix: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     onToggleEnabled: (Boolean) -> Unit,
+    onToggleStrictMode: (Boolean) -> Unit,
     onSaveEndpoint: (String, String) -> Boolean,
     onProbe: () -> Unit,
     onOpenOrGetApp: () -> Unit,
@@ -857,11 +1048,39 @@ private fun PrivacyProxyTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         MiniStatChip("Proxied", proxiedConnections.toString(), Modifier.weight(1f))
+                        MiniStatChip("Drops", killSwitchDrops.toString(), Modifier.weight(1f))
                         MiniStatChip("Errors", proxyErrors.toString(), Modifier.weight(1f))
                         MiniStatChip(
                             "Latency",
                             if (latencyMs > 0L) "${latencyMs} ms" else "—",
                             Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Strict Kill Switch (Fail-Closed)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Drops non-LAN TCP with RST whenever Tor/I2P proxy stops instead of leaking your real IP.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = proxyStrictMode,
+                            onCheckedChange = onToggleStrictMode,
+                            modifier = Modifier.testTag("${testTagPrefix}_strict_mode_switch"),
                         )
                     }
                 }
