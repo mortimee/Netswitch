@@ -25,7 +25,14 @@ object ProxyAppDetector {
     fun findInstalledPackage(context: Context, candidates: List<String>): String? {
         val pm = context.packageManager
         for (pkg in candidates) {
-            val installed = runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
+            val installed = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, android.content.pm.PackageManager.PackageInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0)
+                }
+            }.isSuccess
             if (installed) return pkg
         }
         return null
@@ -38,10 +45,10 @@ object ProxyAppDetector {
             }
         }.getOrNull()
 
-    fun buildOrbotStartIntent(): Intent =
+    fun buildOrbotStartIntent(context: Context): Intent =
         Intent("org.torproject.android.intent.action.START").apply {
             setPackage("org.torproject.android")
-            putExtra("org.torproject.android.intent.extra.PACKAGE_NAME", "com.aistudio.netswitch.k7m9xp")
+            putExtra("org.torproject.android.intent.extra.PACKAGE_NAME", context.packageName)
         }
 
     fun buildOpenUrlIntent(url: String): Intent =

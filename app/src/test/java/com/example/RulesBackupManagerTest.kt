@@ -131,4 +131,40 @@ class RulesBackupManagerTest {
         assertEquals(false, decoded.rules.first().allowWifi)
         assertEquals(false, decoded.rules.first().allowData)
     }
+
+    @Test
+    fun decode_rejectsDeepNestingAndSanitizesUntrustedPrivacyAndPackageFields() {
+        val deeplyNested = "[".repeat(40) + "]".repeat(40)
+        assertTrue(
+            RulesBackupManager.decode("""{"format":"netswitch_rules_backup","version":1,"rules":$deeplyNested}""").isFailure,
+        )
+
+        val json = """
+            {
+              "format": "netswitch_rules_backup",
+              "version": 1,
+              "rules": [
+                {"packageName": "bad/pkg\\name", "mode": "blocked"},
+                {"packageName": "com.example.good", "mode": "wifi_only"}
+              ],
+              "privacy": {
+                "dnsEnabled": true,
+                "customDohUrl": "http://insecure.example.com/dns-query",
+                "torHost": "bad host name",
+                "torPort": 99999,
+                "i2pHost": "   ",
+                "i2pPort": 0
+              }
+            }
+        """.trimIndent()
+        val decoded = RulesBackupManager.decode(json).getOrThrow()
+        assertEquals(1, decoded.rules.size)
+        assertEquals("com.example.good", decoded.rules.first().packageName)
+        val p = decoded.privacy!!
+        assertEquals("", p.customDohUrl)
+        assertEquals("127.0.0.1", p.torHost)
+        assertEquals(65535, p.torPort)
+        assertEquals("127.0.0.1", p.i2pHost)
+        assertEquals(1, p.i2pPort)
+    }
 }

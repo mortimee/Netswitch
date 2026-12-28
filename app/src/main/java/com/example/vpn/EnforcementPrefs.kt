@@ -39,7 +39,9 @@ object EnforcementPrefs {
     private const val KEY_PRIVACY_CUSTOM_DOH_URL = "privacy_custom_doh_url"
     private const val KEY_PRIVACY_DNS_STRICT = "privacy_dns_strict_mode"
     private const val KEY_PRIVACY_PROXY_STRICT = "privacy_proxy_strict_mode"
+    private const val KEY_PRIVACY_BLOCK_LEAK_BYPASSES = "privacy_block_leak_bypasses"
     private const val KEY_PRIVACY_BLOCKED_DOMAINS = "privacy_blocked_domains"
+    private const val KEY_PRIVACY_TOR_USE_BUILTIN = "privacy_tor_use_builtin"
     private const val KEY_PRIVACY_TOR_HOST = "privacy_tor_host"
     private const val KEY_PRIVACY_TOR_PORT = "privacy_tor_port"
     private const val KEY_PRIVACY_I2P_HOST = "privacy_i2p_host"
@@ -194,7 +196,9 @@ object EnforcementPrefs {
             customDohUrl = p.getString(KEY_PRIVACY_CUSTOM_DOH_URL, "").orEmpty(),
             dnsStrictMode = p.getBoolean(KEY_PRIVACY_DNS_STRICT, false),
             proxyStrictMode = p.getBoolean(KEY_PRIVACY_PROXY_STRICT, false),
+            blockLeakBypasses = p.getBoolean(KEY_PRIVACY_BLOCK_LEAK_BYPASSES, true),
             blockedDomains = rawDomains.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toSet(),
+            torUseBuiltIn = p.getBoolean(KEY_PRIVACY_TOR_USE_BUILTIN, true),
             torHost = p.getString(KEY_PRIVACY_TOR_HOST, PrivacyConfig.DEFAULT_LOCAL_HOST)
                 ?.takeIf { it.isNotBlank() } ?: PrivacyConfig.DEFAULT_LOCAL_HOST,
             torPort = p.getInt(KEY_PRIVACY_TOR_PORT, PrivacyConfig.DEFAULT_TOR_SOCKS_PORT)
@@ -218,7 +222,9 @@ object EnforcementPrefs {
             .putString(KEY_PRIVACY_CUSTOM_DOH_URL, config.customDohUrl.trim())
             .putBoolean(KEY_PRIVACY_DNS_STRICT, config.dnsStrictMode)
             .putBoolean(KEY_PRIVACY_PROXY_STRICT, config.proxyStrictMode)
+            .putBoolean(KEY_PRIVACY_BLOCK_LEAK_BYPASSES, config.blockLeakBypasses)
             .putStringSet(KEY_PRIVACY_BLOCKED_DOMAINS, cleanedDomains)
+            .putBoolean(KEY_PRIVACY_TOR_USE_BUILTIN, config.torUseBuiltIn)
             .putString(KEY_PRIVACY_TOR_HOST, config.torHost.trim().ifEmpty { PrivacyConfig.DEFAULT_LOCAL_HOST })
             .putInt(KEY_PRIVACY_TOR_PORT, config.torPort.coerceIn(1, 65535))
             .putString(KEY_PRIVACY_I2P_HOST, config.i2pHost.trim().ifEmpty { PrivacyConfig.DEFAULT_LOCAL_HOST })

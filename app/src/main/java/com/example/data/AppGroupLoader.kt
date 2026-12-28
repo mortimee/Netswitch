@@ -19,7 +19,12 @@ object AppGroupLoader {
             PackageManager.GET_UNINSTALLED_PACKAGES
         }
 
-        val allApps = pm.getInstalledApplications(flags)
+        val allApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(flags.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledApplications(flags)
+        }
             .filter { it.packageName != context.packageName } // Exclude NetSwitch itself
 
         // Group all packages by their Linux UID

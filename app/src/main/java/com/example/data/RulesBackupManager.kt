@@ -22,7 +22,9 @@ data class RulesBackupPrivacySettings(
     val customDohUrl: String = "",
     val dnsStrictMode: Boolean = false,
     val proxyStrictMode: Boolean = false,
+    val blockLeakBypasses: Boolean = true,
     val blockedDomains: List<String> = emptyList(),
+    val torUseBuiltIn: Boolean = true,
     val torHost: String = "127.0.0.1",
     val torPort: Int = 9050,
     val i2pHost: String = "127.0.0.1",
@@ -137,6 +139,8 @@ object RulesBackupManager {
             sb.append("    \"customDohUrl\": \"").append(escapeJson(p.customDohUrl)).append("\",\n")
             sb.append("    \"dnsStrictMode\": ").append(p.dnsStrictMode).append(",\n")
             sb.append("    \"proxyStrictMode\": ").append(p.proxyStrictMode).append(",\n")
+            sb.append("    \"blockLeakBypasses\": ").append(p.blockLeakBypasses).append(",\n")
+            sb.append("    \"torUseBuiltIn\": ").append(p.torUseBuiltIn).append(",\n")
             sb.append("    \"torHost\": \"").append(escapeJson(p.torHost)).append("\",\n")
             sb.append("    \"torPort\": ").append(p.torPort).append(",\n")
             sb.append("    \"i2pHost\": \"").append(escapeJson(p.i2pHost)).append("\",\n")
@@ -215,7 +219,10 @@ object RulesBackupManager {
             @Suppress("UNCHECKED_CAST")
             val obj = entry as? Map<String, Any?>
                 ?: throw IllegalArgumentException("Invalid backup file: rule entry is malformed.")
-            val pkg = (obj["packageName"] as? String)?.trim().orEmpty()
+            val pkg = (obj["packageName"] as? String)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.none { ch -> ch.code < 0x20 || ch == '/' || ch == '\\' } }
+                .orEmpty()
             if (pkg.isEmpty() || !seenPkgs.add(pkg)) continue
 
             val modeKey = (obj["mode"] as? String)?.let { NetworkMode.fromKey(it).storageKey }
@@ -251,20 +258,37 @@ object RulesBackupManager {
         val privacyObj = root["privacy"] as? Map<String, Any?>
         val privacy = privacyObj?.let { p ->
             val domainsRaw = p["blockedDomains"] as? List<*> ?: emptyList<Any?>()
+            val rawCustomDoh = (p["customDohUrl"] as? String)?.trim().orEmpty()
+            val safeCustomDoh = if (rawCustomDoh.isEmpty()) {
+                ""
+            } else {
+                val parsedUri = runCatching { java.net.URI(rawCustomDoh) }.getOrNull()
+                if (parsedUri != null && parsedUri.scheme.equals("https", ignoreCase = true) && !parsedUri.host.isNullOrBlank()) {
+                    rawCustomDoh
+                } else {
+                    ""
+                }
+            }
+            val safeTorHost = (p["torHost"] as? String)?.trim()?.takeIf { it.isNotEmpty() && !it.any(Char::isWhitespace) }
+                ?: "127.0.0.1"
+            val safeI2pHost = (p["i2pHost"] as? String)?.trim()?.takeIf { it.isNotEmpty() && !it.any(Char::isWhitespace) }
+                ?: "127.0.0.1"
             RulesBackupPrivacySettings(
                 torEnabled = p["torEnabled"] as? Boolean ?: false,
                 dnsEnabled = p["dnsEnabled"] as? Boolean ?: false,
                 i2pEnabled = p["i2pEnabled"] as? Boolean ?: false,
                 dnsProviderId = (p["dnsProviderId"] as? String)?.ifBlank { "cloudflare" } ?: "cloudflare",
-                customDohUrl = (p["customDohUrl"] as? String).orEmpty(),
+                customDohUrl = safeCustomDoh,
                 dnsStrictMode = p["dnsStrictMode"] as? Boolean ?: false,
                 proxyStrictMode = p["proxyStrictMode"] as? Boolean ?: false,
+                blockLeakBypasses = p["blockLeakBypasses"] as? Boolean ?: true,
                 blockedDomains = domainsRaw
                     .mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf(String::isNotEmpty) }
                     .distinct(),
-                torHost = (p["torHost"] as? String)?.takeIf { it.isNotBlank() } ?: "127.0.0.1",
+                torUseBuiltIn = p["torUseBuiltIn"] as? Boolean ?: true,
+                torHost = safeTorHost,
                 torPort = ((p["torPort"] as? Number)?.toInt() ?: 9050).coerceIn(1, 65535),
-                i2pHost = (p["i2pHost"] as? String)?.takeIf { it.isNotBlank() } ?: "127.0.0.1",
+                i2pHost = safeI2pHost,
                 i2pPort = ((p["i2pPort"] as? Number)?.toInt() ?: 4447).coerceIn(1, 65535),
             )
         }
@@ -306,6 +330,7 @@ object RulesBackupManager {
      */
     private class MiniJsonParser(private val input: String) {
         private var pos = 0
+        private var depth = 0
 
         fun parseRootObject(): Map<String, Any?> {
             skipWhitespace()
@@ -333,11 +358,15 @@ object RulesBackupManager {
         }
 
         private fun parseObject(): Map<String, Any?> {
+            if (++depth > MAX_NESTING_DEPTH) {
+                throw IllegalArgumentException("Invalid backup file: nesting depth exceeded.")
+            }
             expect('{')
             val map = LinkedHashMap<String, Any?>()
             skipWhitespace()
             if (peek() == '}') {
                 pos++
+                depth--
                 return map
             }
             while (true) {
@@ -355,6 +384,7 @@ object RulesBackupManager {
                     ',' -> pos++
                     '}' -> {
                         pos++
+                        depth--
                         return map
                     }
                     else -> throw IllegalArgumentException("Expected ',' or '}' at position $pos.")
@@ -363,11 +393,15 @@ object RulesBackupManager {
         }
 
         private fun parseArray(): List<Any?> {
+            if (++depth > MAX_NESTING_DEPTH) {
+                throw IllegalArgumentException("Invalid backup file: nesting depth exceeded.")
+            }
             expect('[')
             val list = ArrayList<Any?>()
             skipWhitespace()
             if (peek() == ']') {
                 pos++
+                depth--
                 return list
             }
             while (true) {
@@ -377,11 +411,16 @@ object RulesBackupManager {
                     ',' -> pos++
                     ']' -> {
                         pos++
+                        depth--
                         return list
                     }
                     else -> throw IllegalArgumentException("Expected ',' or ']' at position $pos.")
                 }
             }
+        }
+
+        private companion object {
+            const val MAX_NESTING_DEPTH = 32
         }
 
         private fun parseString(): String {

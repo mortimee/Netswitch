@@ -4,7 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.privacy.DnsProvider
+import com.example.privacy.DnsQueryLogEntry
 import com.example.privacy.DohDnsResolver
+import com.example.privacy.EmbeddedTorController
 import com.example.privacy.ModuleStatus
 import com.example.privacy.PrivacyConfig
 import com.example.privacy.PrivacyRuntimeState
@@ -26,6 +28,7 @@ data class PrivacyUiState(
     val selectedTab: PrivacyTab = PrivacyTab.MAIN,
     val config: PrivacyConfig = PrivacyConfig(),
     val runtime: PrivacyRuntimeState = PrivacyRuntimeState(),
+    val dnsLog: List<DnsQueryLogEntry> = emptyList(),
     val message: String? = null,
 )
 
@@ -40,6 +43,7 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
             selectedTab = _selectedTab.value,
             config = _config.value,
             runtime = PrivacyStatusManager.state.value,
+            dnsLog = PrivacyStatusManager.dnsLog.value,
         ),
     )
     val uiState: StateFlow<PrivacyUiState> = _uiState.asStateFlow()
@@ -48,6 +52,11 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             PrivacyStatusManager.state.collect { rt ->
                 _uiState.update { it.copy(runtime = rt) }
+            }
+        }
+        viewModelScope.launch {
+            PrivacyStatusManager.dnsLog.collect { entries ->
+                _uiState.update { it.copy(dnsLog = entries) }
             }
         }
         viewModelScope.launch {
@@ -75,7 +84,20 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setTorEnabled(enabled: Boolean) {
         updateConfig { it.copy(torEnabled = enabled) }
-        if (enabled) probeTorProxy()
+        if (enabled && !_config.value.torUseBuiltIn) probeTorProxy()
+    }
+
+    fun setTorUseBuiltIn(useBuiltIn: Boolean) {
+        updateConfig { it.copy(torUseBuiltIn = useBuiltIn) }
+        if (!useBuiltIn && _config.value.torEnabled) {
+            probeTorProxy()
+        }
+    }
+
+    fun requestNewTorIdentity() {
+        EmbeddedTorController.requestNewIdentity { _, msg ->
+            postMessage(msg)
+        }
     }
 
     fun setDnsEnabled(enabled: Boolean) {
@@ -93,6 +115,14 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setProxyStrictMode(enabled: Boolean) {
         updateConfig { it.copy(proxyStrictMode = enabled) }
+    }
+
+    fun setBlockLeakBypasses(enabled: Boolean) {
+        updateConfig { it.copy(blockLeakBypasses = enabled) }
+    }
+
+    fun clearDnsLog() {
+        PrivacyStatusManager.clearDnsLog()
     }
 
     fun addBlockedDomain(rawDomain: String): String? {
@@ -185,15 +215,17 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
 
     fun probeTorProxy() {
         val cfg = _config.value
+        val host = if (cfg.torUseBuiltIn) PrivacyConfig.DEFAULT_LOCAL_HOST else cfg.torHost
+        val port = if (cfg.torUseBuiltIn) (EmbeddedTorController.currentSocksPort() ?: cfg.torPort) else cfg.torPort
         PrivacyStatusManager.update {
             it.copy(
                 isProbingTor = true,
                 torStatus = ModuleStatus.CHECKING,
-                torStatusDetail = "Checking ${cfg.torHost}:${cfg.torPort}...",
+                torStatusDetail = "Checking $host:$port...",
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val res = Socks5ProxyClient.probeSocks5(cfg.torHost, cfg.torPort)
+            val res = Socks5ProxyClient.probeSocks5(host, port)
             PrivacyStatusManager.update {
                 it.copy(
                     isProbingTor = false,
@@ -202,7 +234,11 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
                         cfg.torEnabled -> ModuleStatus.UNAVAILABLE
                         else -> ModuleStatus.STOPPED
                     },
-                    torStatusDetail = res.message,
+                    torStatusDetail = if (res.reachable && cfg.torUseBuiltIn) {
+                        "Active · Built-in Tor ($host:$port)"
+                    } else {
+                        res.message
+                    },
                     torLastLatencyMs = if (res.reachable) res.latencyMs else 0L,
                 )
             }
@@ -260,7 +296,7 @@ class PrivacyViewModel(application: Application) : AndroidViewModel(application)
         val pkg = _uiState.value.runtime.torAppPackage
             ?: ProxyAppDetector.findInstalledPackage(appContext, ProxyAppDetector.TOR_PACKAGES)
         if (pkg != null) {
-            runCatching { appContext.sendBroadcast(ProxyAppDetector.buildOrbotStartIntent()) }
+            runCatching { appContext.sendBroadcast(ProxyAppDetector.buildOrbotStartIntent(appContext)) }
             val launch = ProxyAppDetector.buildLaunchIntent(appContext, pkg)
             if (launch != null) {
                 runCatching { appContext.startActivity(launch) }

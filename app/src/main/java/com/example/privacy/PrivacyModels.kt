@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
 
 enum class PrivacyTab(val label: String) {
     MAIN("MAIN"),
@@ -72,7 +73,9 @@ data class PrivacyConfig(
     val customDohUrl: String = "",
     val dnsStrictMode: Boolean = false,
     val proxyStrictMode: Boolean = false,
+    val blockLeakBypasses: Boolean = true,
     val blockedDomains: Set<String> = emptySet(),
+    val torUseBuiltIn: Boolean = true,
     val torHost: String = DEFAULT_LOCAL_HOST,
     val torPort: Int = DEFAULT_TOR_SOCKS_PORT,
     val i2pHost: String = DEFAULT_LOCAL_HOST,
@@ -103,6 +106,9 @@ data class PrivacyRuntimeState(
     val isTestingDns: Boolean = false,
     val torStatus: ModuleStatus = ModuleStatus.STOPPED,
     val torStatusDetail: String = "Stopped",
+    val torBootstrapPercent: Int = 0,
+    val torBootstrapSummary: String = "",
+    val isTorBuiltInRunning: Boolean = false,
     val torProxiedConnections: Long = 0L,
     val torProxyErrors: Long = 0L,
     val torLastLatencyMs: Long = 0L,
@@ -118,11 +124,34 @@ data class PrivacyRuntimeState(
     val i2pAppPackage: String? = null,
     val isProbingI2p: Boolean = false,
     val proxyKillSwitchDrops: Long = 0L,
+    val leakBypassDrops: Long = 0L,
+)
+
+enum class DnsQueryOutcome {
+    ALLOWED,
+    CACHED,
+    BLOCKED,
+    ERROR,
+}
+
+data class DnsQueryLogEntry(
+    val id: Long,
+    val timestampMs: Long,
+    val domain: String,
+    val appName: String,
+    val outcome: DnsQueryOutcome,
+    val latencyMs: Long,
 )
 
 object PrivacyStatusManager {
+    private const val MAX_DNS_LOG_ENTRIES = 150
+    private val nextLogId = AtomicLong(1L)
+
     private val _state = MutableStateFlow(PrivacyRuntimeState())
     val state: StateFlow<PrivacyRuntimeState> = _state.asStateFlow()
+
+    private val _dnsLog = MutableStateFlow<List<DnsQueryLogEntry>>(emptyList())
+    val dnsLog: StateFlow<List<DnsQueryLogEntry>> = _dnsLog.asStateFlow()
 
     private val _configSyncToken = MutableStateFlow(0L)
     val configSyncToken: StateFlow<Long> = _configSyncToken.asStateFlow()
@@ -153,6 +182,38 @@ object PrivacyStatusManager {
         _state.update { it.copy(dnsErrors = it.dnsErrors + 1L) }
     }
 
+    fun recordDnsLog(
+        domain: String,
+        appName: String,
+        outcome: DnsQueryOutcome,
+        latencyMs: Long = 0L,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val cleanedDomain = domain.trim().lowercase()
+        if (cleanedDomain.isEmpty()) return
+        val entry = DnsQueryLogEntry(
+            id = nextLogId.getAndIncrement(),
+            timestampMs = timestampMs,
+            domain = cleanedDomain,
+            appName = appName.ifBlank { "App" },
+            outcome = outcome,
+            latencyMs = latencyMs.coerceAtLeast(0L),
+        )
+        _dnsLog.update { current ->
+            val updated = ArrayList<DnsQueryLogEntry>(minOf(current.size + 1, MAX_DNS_LOG_ENTRIES))
+            updated.add(entry)
+            val copyCount = minOf(current.size, MAX_DNS_LOG_ENTRIES - 1)
+            for (i in 0 until copyCount) {
+                updated.add(current[i])
+            }
+            updated
+        }
+    }
+
+    fun clearDnsLog() {
+        _dnsLog.value = emptyList()
+    }
+
     fun recordTorConnection() {
         _state.update { it.copy(torProxiedConnections = it.torProxiedConnections + 1L) }
     }
@@ -173,6 +234,10 @@ object PrivacyStatusManager {
         _state.update { it.copy(proxyKillSwitchDrops = it.proxyKillSwitchDrops + 1L) }
     }
 
+    fun recordLeakBypassDrop() {
+        _state.update { it.copy(leakBypassDrops = it.leakBypassDrops + 1L) }
+    }
+
     fun markServiceStopped() {
         _state.update {
             it.copy(
@@ -180,10 +245,56 @@ object PrivacyStatusManager {
                 dnsStatusDetail = "Stopped",
                 torStatus = ModuleStatus.STOPPED,
                 torStatusDetail = "Stopped",
+                torBootstrapPercent = 0,
+                torBootstrapSummary = "",
+                isTorBuiltInRunning = false,
                 i2pStatus = ModuleStatus.STOPPED,
                 i2pStatusDetail = "Stopped",
             )
         }
+    }
+}
+
+enum class LeakBlockReason {
+    NONE,
+    DNS_TCP_BYPASS,
+    DOT_BYPASS,
+    QUIC_BYPASS,
+    NON_DNS_UDP_PROXY_LEAK,
+}
+
+object LeakGuard {
+    const val DNS_PORT = 53
+    const val DOT_PORT = 853
+    const val QUIC_PORT = 443
+
+    fun evaluateTcpLeak(
+        dstPort: Int,
+        isLan: Boolean,
+        blockDnsBypass: Boolean,
+    ): LeakBlockReason {
+        if (isLan || !blockDnsBypass) return LeakBlockReason.NONE
+        return when (dstPort) {
+            DNS_PORT -> LeakBlockReason.DNS_TCP_BYPASS
+            DOT_PORT -> LeakBlockReason.DOT_BYPASS
+            else -> LeakBlockReason.NONE
+        }
+    }
+
+    fun evaluateUdpLeak(
+        dstPort: Int,
+        isLan: Boolean,
+        blockDnsBypass: Boolean,
+        blockNonDnsUdpForProxy: Boolean,
+    ): LeakBlockReason {
+        if (isLan) return LeakBlockReason.NONE
+        if (blockNonDnsUdpForProxy && dstPort != DNS_PORT) {
+            return LeakBlockReason.NON_DNS_UDP_PROXY_LEAK
+        }
+        if (blockDnsBypass && dstPort == QUIC_PORT) {
+            return LeakBlockReason.QUIC_BYPASS
+        }
+        return LeakBlockReason.NONE
     }
 }
 

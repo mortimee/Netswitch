@@ -13,6 +13,8 @@ import android.system.OsConstants
 import com.example.data.NetworkMode
 import com.example.data.TrafficEventEntity
 import com.example.privacy.DohDnsResolver
+import com.example.privacy.LeakBlockReason
+import com.example.privacy.LeakGuard
 import com.example.privacy.PrivacyStatusManager
 import com.example.privacy.Socks5ProxyClient
 import com.example.security.IpBlocklistMatcher
@@ -56,8 +58,10 @@ class TunPacketForwarder(
     private val ipBlocklistMatcher: IpBlocklistMatcher = IpBlocklistMatcher(emptyList()),
     private val dohDnsResolver: DohDnsResolver? = null,
     private val dnsStrictMode: Boolean = false,
+    private val blockDnsBypass: Boolean = false,
     private val socksProxyProvider: (() -> SocksProxyTarget?)? = null,
     private val isProxyKillSwitchBlocking: () -> Boolean = { false },
+    private val isNonDnsUdpProxyLeakBlocked: () -> Boolean = { false },
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -428,13 +432,36 @@ class TunPacketForwarder(
         logEvent: Boolean = true,
     ) {
         val key = SessionKey(packet.version, packet.protocol, packet.srcPort, packet.dstIpString, packet.dstPort)
+        val isLan = IpPacketParser.isLanAddress(packet.dstIpBytes)
+        val internetAllowed = target.disposition == CaptureDisposition.FORWARD_DEFAULT ||
+            target.disposition == CaptureDisposition.BLOCK_LAN_ONLY
         if (packet.protocol == IpPacketParser.PROTO_UDP) {
+            // Close QUIC (UDP 443) and non-DNS UDP leaks around DoH / TCP-only SOCKS5 proxies
+            if (network == null && internetAllowed) {
+                val udpLeak = LeakGuard.evaluateUdpLeak(
+                    dstPort = packet.dstPort,
+                    isLan = isLan,
+                    blockDnsBypass = blockDnsBypass,
+                    blockNonDnsUdpForProxy = isNonDnsUdpProxyLeakBlocked(),
+                )
+                if (udpLeak != LeakBlockReason.NONE) {
+                    PrivacyStatusManager.recordLeakBypassDrop()
+                    val reject = IpPacketParser.buildRejectReply(
+                        originalBuffer = rawBuffer,
+                        originalLength = packet.totalLength.coerceAtMost(rawBuffer.size),
+                        packet = packet,
+                    )
+                    if (reject != null) {
+                        writeToTun(tunOut, reject)
+                    }
+                    return
+                }
+            }
+
             val payload = IpPacketParser.copyPayload(rawBuffer, packet)
             if (payload.isEmpty()) return
 
             // Intercept UDP port 53 queries via real encrypted DNS-over-HTTPS ONLY for apps allowed internet access
-            val internetAllowed = target.disposition == CaptureDisposition.FORWARD_DEFAULT ||
-                target.disposition == CaptureDisposition.BLOCK_LAN_ONLY
             val resolver = dohDnsResolver
             val executor = dohExecutor
             if (packet.dstPort == DohDnsResolver.DNS_PORT &&
@@ -447,10 +474,11 @@ class TunPacketForwarder(
                 val dstIpCopy = packet.dstIpBytes.copyOf()
                 val srcPort = packet.srcPort
                 val dstPort = packet.dstPort
+                val appLabel = target.appName
                 val submitted = runCatching {
                     executor.execute {
                         if (!running.get()) return@execute
-                        val dnsReply = resolver.resolve(payload)
+                        val dnsReply = resolver.resolve(payload, appName = appLabel)
                         if (dnsReply != null && running.get()) {
                             val respPkt = IpPacketParser.buildUdpResponse(
                                 srcIp = dstIpCopy,
@@ -488,9 +516,19 @@ class TunPacketForwarder(
 
             forwardRawUdpPayload(key, packet, payload, target, network, eventAction, logEvent)
         } else if (packet.protocol == IpPacketParser.PROTO_TCP) {
-            val isLan = IpPacketParser.isLanAddress(packet.dstIpBytes)
-            val internetAllowed = target.disposition == CaptureDisposition.FORWARD_DEFAULT ||
-                target.disposition == CaptureDisposition.BLOCK_LAN_ONLY
+            // Close TCP port 53 and DNS-over-TLS (port 853) bypasses so apps must use encrypted DoH
+            if (network == null && internetAllowed) {
+                val tcpLeak = LeakGuard.evaluateTcpLeak(
+                    dstPort = packet.dstPort,
+                    isLan = isLan,
+                    blockDnsBypass = blockDnsBypass,
+                )
+                if (tcpLeak != LeakBlockReason.NONE) {
+                    PrivacyStatusManager.recordLeakBypassDrop()
+                    writeToTun(tunOut, IpPacketParser.buildTcpRstReply(packet))
+                    return
+                }
+            }
             val proxyTarget = if (network == null && !isLan && internetAllowed) socksProxyProvider?.invoke() else null
             if (network == null && !isLan && internetAllowed && proxyTarget == null && isProxyKillSwitchBlocking()) {
                 PrivacyStatusManager.recordProxyKillSwitchDrop()
@@ -583,18 +621,21 @@ class TunPacketForwarder(
         session.lastActiveMs = System.currentTimeMillis()
 
         if ((packet.tcpFlags and IpPacketParser.TCP_FIN) != 0) {
-            session.clientAck = (packet.tcpSeq + packet.payloadLength + 1L) and 0xFFFFFFFFL
-            val ack = IpPacketParser.buildTcpPacket(
-                srcIp = session.dstIpBytes,
-                dstIp = session.srcIp,
-                srcPort = key.dstPort,
-                dstPort = key.srcPort,
-                seqNum = session.mySeq,
-                ackNum = session.clientAck,
-                flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK,
-            )
-            writeToTun(tunOut, ack)
-            session.closed = true
+            val finAck = synchronized(session) {
+                if (session.closed) return
+                session.closed = true
+                session.clientAck = (packet.tcpSeq + packet.payloadLength + 1L) and 0xFFFFFFFFL
+                IpPacketParser.buildTcpPacket(
+                    srcIp = session.dstIpBytes,
+                    dstIp = session.srcIp,
+                    srcPort = key.dstPort,
+                    dstPort = key.srcPort,
+                    seqNum = session.mySeq,
+                    ackNum = session.clientAck,
+                    flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK,
+                )
+            }
+            writeToTun(tunOut, finAck)
             proxiedTcpSessions.remove(key)
             runCatching { session.socket?.close() }
             return
@@ -602,22 +643,24 @@ class TunPacketForwarder(
 
         if (packet.payloadLength > 0 && session.connected && !session.closed) {
             val payload = IpPacketParser.copyPayload(rawBuffer, packet)
+            if (payload.isEmpty()) return
             val out = session.outStream ?: return
-            session.clientAck = (packet.tcpSeq + payload.size) and 0xFFFFFFFFL
             runCatching {
-                synchronized(session) {
+                val ackPkt = synchronized(session) {
+                    if (session.closed) return
+                    session.clientAck = (packet.tcpSeq + payload.size) and 0xFFFFFFFFL
                     out.write(payload)
                     out.flush()
+                    IpPacketParser.buildTcpPacket(
+                        srcIp = session.dstIpBytes,
+                        dstIp = session.srcIp,
+                        srcPort = key.dstPort,
+                        dstPort = key.srcPort,
+                        seqNum = session.mySeq,
+                        ackNum = session.clientAck,
+                        flags = IpPacketParser.TCP_ACK,
+                    )
                 }
-                val ackPkt = IpPacketParser.buildTcpPacket(
-                    srcIp = session.dstIpBytes,
-                    dstIp = session.srcIp,
-                    srcPort = key.dstPort,
-                    dstPort = key.srcPort,
-                    seqNum = session.mySeq,
-                    ackNum = session.clientAck,
-                    flags = IpPacketParser.TCP_ACK,
-                )
                 writeToTun(tunOut, ackPkt)
             }.onFailure {
                 session.closed = true
@@ -688,19 +731,25 @@ class TunPacketForwarder(
                 }
                 if (n > 0) {
                     session.lastActiveMs = System.currentTimeMillis()
-                    val resp = IpPacketParser.buildTcpPacket(
-                        srcIp = session.dstIpBytes,
-                        dstIp = session.srcIp,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        seqNum = session.mySeq,
-                        ackNum = session.clientAck,
-                        flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
-                        payload = buf,
-                        payloadLength = n,
-                    )
-                    session.mySeq = (session.mySeq + n) and 0xFFFFFFFFL
-                    writeToTun(tunOut, resp)
+                    var offset = 0
+                    while (offset < n && running.get() && !session.closed) {
+                        val chunkLen = minOf(IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD, n - offset)
+                        val resp = IpPacketParser.buildTcpPacket(
+                            srcIp = session.dstIpBytes,
+                            dstIp = session.srcIp,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seqNum = session.mySeq,
+                            ackNum = session.clientAck,
+                            flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
+                            payload = buf,
+                            payloadLength = chunkLen,
+                            payloadOffset = offset,
+                        )
+                        session.mySeq = (session.mySeq + chunkLen) and 0xFFFFFFFFL
+                        offset += chunkLen
+                        writeToTun(tunOut, resp)
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -723,8 +772,9 @@ class TunPacketForwarder(
         target: CapturedAppTarget,
         network: Network?,
     ): UdpSession? {
+        var channel: DatagramChannel? = null
         return try {
-            val channel = DatagramChannel.open()
+            channel = DatagramChannel.open()
             channel.configureBlocking(false)
             vpnService.protect(channel.socket())
             network?.bindSocket(channel.socket())
@@ -737,11 +787,17 @@ class TunPacketForwarder(
                 target = target,
                 boundNetwork = network,
             )
-            udpSessions[key] = session
             selector.wakeup()
             channel.register(selector, SelectionKey.OP_READ, session)
-            session
+            if (channel.isOpen) {
+                udpSessions[key] = session
+                session
+            } else {
+                null
+            }
         } catch (_: Exception) {
+            udpSessions.remove(key)
+            runCatching { channel?.close() }
             null
         }
     }
@@ -763,8 +819,9 @@ class TunPacketForwarder(
         if ((packet.tcpFlags and IpPacketParser.TCP_SYN) != 0 && (packet.tcpFlags and IpPacketParser.TCP_ACK) == 0) {
             // New outbound TCP connection
             tcpSessions.remove(key)?.let { runCatching { it.channel.close() } }
+            var channel: SocketChannel? = null
             try {
-                val channel = SocketChannel.open()
+                channel = SocketChannel.open()
                 channel.configureBlocking(false)
                 vpnService.protect(channel.socket())
                 network?.bindSocket(channel.socket())
@@ -781,14 +838,18 @@ class TunPacketForwarder(
                     clientAck = (packet.tcpSeq + 1L) and 0xFFFFFFFFL,
                     connected = connectedImmediately,
                 )
-                tcpSessions[key] = session
                 selector.wakeup()
                 val ops = if (connectedImmediately) SelectionKey.OP_READ else SelectionKey.OP_CONNECT
                 channel.register(selector, ops, session)
-                if (connectedImmediately) {
-                    sendTcpSynAck(session, tunOut)
+                if (channel.isOpen) {
+                    tcpSessions[key] = session
+                    if (connectedImmediately) {
+                        sendTcpSynAck(session, tunOut)
+                    }
                 }
             } catch (_: Exception) {
+                tcpSessions.remove(key)
+                runCatching { channel?.close() }
                 writeToTun(tunOut, IpPacketParser.buildTcpRstReply(packet))
             }
             return
@@ -819,8 +880,18 @@ class TunPacketForwarder(
             session.clientAck = (packet.tcpSeq + payload.size) and 0xFFFFFFFFL
             runCatching {
                 val buf = ByteBuffer.wrap(payload)
+                var zeroWriteRetries = 0
                 while (buf.hasRemaining()) {
-                    session.channel.write(buf)
+                    val written = session.channel.write(buf)
+                    if (written == 0) {
+                        zeroWriteRetries++
+                        if (zeroWriteRetries > MAX_WRITE_ZERO_RETRIES) {
+                            throw java.io.IOException("Socket send buffer full")
+                        }
+                        Thread.yield()
+                    } else {
+                        zeroWriteRetries = 0
+                    }
                 }
                 if (network != null) {
                     VpnStatusManager.addMobileRoutedBytes(payload.size.toLong())
@@ -912,19 +983,25 @@ class TunPacketForwarder(
                                     if (attachment.boundNetwork != null) {
                                         VpnStatusManager.addMobileRoutedBytes(bytesRead.toLong())
                                     }
-                                    val resp = IpPacketParser.buildTcpPacket(
-                                        srcIp = attachment.dstIpBytes,
-                                        dstIp = attachment.srcIp,
-                                        srcPort = attachment.key.dstPort,
-                                        dstPort = attachment.key.srcPort,
-                                        seqNum = attachment.mySeq,
-                                        ackNum = attachment.clientAck,
-                                        flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
-                                        payload = data,
-                                        payloadLength = bytesRead,
-                                    )
-                                    attachment.mySeq = (attachment.mySeq + bytesRead) and 0xFFFFFFFFL
-                                    writeToTun(tunOut, resp)
+                                    var offset = 0
+                                    while (offset < bytesRead && running.get()) {
+                                        val chunkLen = minOf(IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD, bytesRead - offset)
+                                        val resp = IpPacketParser.buildTcpPacket(
+                                            srcIp = attachment.dstIpBytes,
+                                            dstIp = attachment.srcIp,
+                                            srcPort = attachment.key.dstPort,
+                                            dstPort = attachment.key.srcPort,
+                                            seqNum = attachment.mySeq,
+                                            ackNum = attachment.clientAck,
+                                            flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
+                                            payload = data,
+                                            payloadLength = chunkLen,
+                                            payloadOffset = offset,
+                                        )
+                                        attachment.mySeq = (attachment.mySeq + chunkLen) and 0xFFFFFFFFL
+                                        offset += chunkLen
+                                        writeToTun(tunOut, resp)
+                                    }
                                 } else if (bytesRead < 0) {
                                     val fin = IpPacketParser.buildTcpPacket(
                                         srcIp = attachment.dstIpBytes,
@@ -983,6 +1060,20 @@ class TunPacketForwarder(
             val expired = nowMs - s.lastActiveMs > 120_000L
             if (expired) runCatching { s.channel.close() }
             expired
+        }
+        proxiedTcpSessions.entries.removeIf { (_, s) ->
+            val expired = s.closed || (nowMs - s.lastActiveMs > 180_000L)
+            if (expired) {
+                s.closed = true
+                runCatching { s.socket?.close() }
+            }
+            expired
+        }
+        if (lastLogTimestamps.size > MAX_LOG_THROTTLE_ENTRIES) {
+            lastLogTimestamps.entries.removeIf { (_, ts) -> nowMs - ts > 60_000L }
+            if (lastLogTimestamps.size > MAX_LOG_THROTTLE_ENTRIES) {
+                lastLogTimestamps.clear()
+            }
         }
     }
 
@@ -1052,6 +1143,8 @@ class TunPacketForwarder(
     companion object {
         private const val MAX_TRANSIENT_READ_RETRIES = 8
         private const val TRANSIENT_RETRY_BASE_MS = 35L
+        private const val MAX_WRITE_ZERO_RETRIES = 200
+        private const val MAX_LOG_THROTTLE_ENTRIES = 1_024
 
         /**
          * Returns true only for recoverable transient read errors (never closed/revoked FD errors

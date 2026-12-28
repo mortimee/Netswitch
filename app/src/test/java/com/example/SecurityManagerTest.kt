@@ -39,6 +39,7 @@ class SecurityManagerTest {
         val salt = SecurityManager.generateSaltHex()
         val hash = SecurityManager.hashWithSalt(salt, "MyGuard#42")
 
+        assertTrue(hash.startsWith("pbkdf2_sha256$"))
         assertTrue(SecurityManager.verifySaltedHash(salt, hash, "MyGuard#42"))
         assertFalse(SecurityManager.verifySaltedHash(salt, hash, "myguard#42"))
         assertFalse(SecurityManager.verifySaltedHash(salt, hash, "WrongPass"))
@@ -46,5 +47,15 @@ class SecurityManagerTest {
 
         val differentSalt = SecurityManager.generateSaltHex()
         assertFalse(SecurityManager.verifySaltedHash(differentSalt, hash, "MyGuard#42"))
+    }
+
+    @Test
+    fun legacySha256Hash_remainsBackwardCompatibleForSeamlessUpgrade() {
+        val salt = SecurityManager.generateSaltHex()
+        val legacyHash = SecurityManager.hashLegacySha256(salt, "Legacy#123")
+
+        assertFalse(legacyHash.startsWith("pbkdf2_sha256$"))
+        assertTrue(SecurityManager.verifySaltedHash(salt, legacyHash, "Legacy#123"))
+        assertFalse(SecurityManager.verifySaltedHash(salt, legacyHash, "Wrong#123"))
     }
 }

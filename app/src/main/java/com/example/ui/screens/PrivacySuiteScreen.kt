@@ -49,6 +49,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -94,10 +95,14 @@ fun PrivacySuiteScreen(
     onFirewallLockClick: () -> Unit,
     onOpenFirewallTab: () -> Unit,
     onSetTorEnabled: (Boolean) -> Unit,
+    onSetTorUseBuiltIn: (Boolean) -> Unit,
+    onRequestNewTorIdentity: () -> Unit,
     onSetDnsEnabled: (Boolean) -> Unit,
     onSetI2pEnabled: (Boolean) -> Unit,
     onSetDnsStrictMode: (Boolean) -> Unit,
     onSetProxyStrictMode: (Boolean) -> Unit,
+    onSetBlockLeakBypasses: (Boolean) -> Unit,
+    onClearDnsLog: () -> Unit,
     onAddBlockedDomain: (String) -> String?,
     onRemoveBlockedDomain: (String) -> Unit,
     onAddPresetDomains: (String, Collection<String>) -> Unit,
@@ -269,8 +274,11 @@ fun PrivacySuiteScreen(
                 PrivacyTab.DNS -> PrivacyDnsTab(
                     config = uiState.config,
                     runtime = uiState.runtime,
+                    dnsLog = uiState.dnsLog,
                     onSetDnsEnabled = onSetDnsEnabled,
                     onSetDnsStrictMode = onSetDnsStrictMode,
+                    onSetBlockLeakBypasses = onSetBlockLeakBypasses,
+                    onClearDnsLog = onClearDnsLog,
                     onAddBlockedDomain = onAddBlockedDomain,
                     onRemoveBlockedDomain = onRemoveBlockedDomain,
                     onAddPresetDomains = onAddPresetDomains,
@@ -280,9 +288,14 @@ fun PrivacySuiteScreen(
                 )
                 PrivacyTab.TOR -> PrivacyProxyTab(
                     title = "Hide IP with TOR",
-                    description = "Routes non-LAN TCP connections through a real local Tor SOCKS5 proxy (such as Orbot or a tor daemon). This app never simulates Tor connectivity.",
+                    description = if (uiState.config.torUseBuiltIn) {
+                        "Runs NetSwitch's bundled native Tor daemon directly inside the app—no Orbot or companion app required. Never simulates Tor connectivity."
+                    } else {
+                        "Routes non-LAN TCP connections through an external local Tor SOCKS5 proxy (such as Orbot). Never simulates Tor connectivity."
+                    },
                     enabled = uiState.config.torEnabled,
                     proxyStrictMode = uiState.config.proxyStrictMode,
+                    blockLeakBypasses = uiState.config.blockLeakBypasses,
                     host = uiState.config.torHost,
                     port = uiState.config.torPort,
                     status = uiState.runtime.torStatus,
@@ -293,13 +306,20 @@ fun PrivacySuiteScreen(
                     installActionLabel = if (uiState.runtime.torAppInstalled) "Open / Start Orbot" else "Get Orbot",
                     proxiedConnections = uiState.runtime.torProxiedConnections,
                     proxyErrors = uiState.runtime.torProxyErrors,
-                    killSwitchDrops = uiState.runtime.proxyKillSwitchDrops,
+                    killSwitchDrops = uiState.runtime.proxyKillSwitchDrops + uiState.runtime.leakBypassDrops,
                     latencyMs = uiState.runtime.torLastLatencyMs,
                     isProbing = uiState.runtime.isProbingTor,
                     testTagPrefix = "tor",
                     icon = Icons.Default.VpnLock,
+                    useBuiltInTor = uiState.config.torUseBuiltIn,
+                    bootstrapPercent = uiState.runtime.torBootstrapPercent,
+                    bootstrapSummary = uiState.runtime.torBootstrapSummary,
+                    isBuiltInRunning = uiState.runtime.isTorBuiltInRunning,
+                    onToggleUseBuiltIn = onSetTorUseBuiltIn,
+                    onRequestNewIdentity = onRequestNewTorIdentity,
                     onToggleEnabled = onSetTorEnabled,
                     onToggleStrictMode = onSetProxyStrictMode,
+                    onToggleBlockLeakBypasses = onSetBlockLeakBypasses,
                     onSaveEndpoint = onSaveTorEndpoint,
                     onProbe = onProbeTorProxy,
                     onOpenOrGetApp = onOpenOrGetTorApp,
@@ -309,6 +329,7 @@ fun PrivacySuiteScreen(
                     description = "Routes non-LAN TCP connections through a real local Purple I2P / i2pd SOCKS5 proxy (default 127.0.0.1:4447). Never fakes I2P routing.",
                     enabled = uiState.config.i2pEnabled,
                     proxyStrictMode = uiState.config.proxyStrictMode,
+                    blockLeakBypasses = uiState.config.blockLeakBypasses,
                     host = uiState.config.i2pHost,
                     port = uiState.config.i2pPort,
                     status = uiState.runtime.i2pStatus,
@@ -319,13 +340,14 @@ fun PrivacySuiteScreen(
                     installActionLabel = if (uiState.runtime.i2pAppInstalled) "Open Purple I2P" else "Get Purple I2P",
                     proxiedConnections = uiState.runtime.i2pProxiedConnections,
                     proxyErrors = uiState.runtime.i2pProxyErrors,
-                    killSwitchDrops = uiState.runtime.proxyKillSwitchDrops,
+                    killSwitchDrops = uiState.runtime.proxyKillSwitchDrops + uiState.runtime.leakBypassDrops,
                     latencyMs = uiState.runtime.i2pLastLatencyMs,
                     isProbing = uiState.runtime.isProbingI2p,
                     testTagPrefix = "i2p",
                     icon = Icons.Default.Hub,
                     onToggleEnabled = onSetI2pEnabled,
                     onToggleStrictMode = onSetProxyStrictMode,
+                    onToggleBlockLeakBypasses = onSetBlockLeakBypasses,
                     onSaveEndpoint = onSaveI2pEndpoint,
                     onProbe = onProbeI2pProxy,
                     onOpenOrGetApp = onOpenOrGetI2pApp,
@@ -576,7 +598,7 @@ private fun formatStatusLine(
     if (!isVpnRunning || !enabled) return "$name Stopped"
     return when (status) {
         ModuleStatus.STOPPED -> "$name Stopped"
-        ModuleStatus.CHECKING -> "$name Checking..."
+        ModuleStatus.CHECKING -> if (detail.startsWith("Bootstrapping")) "$name · $detail" else "$name Checking..."
         ModuleStatus.ACTIVE -> "$name Active · ${detail.removePrefix("Active · ")}"
         ModuleStatus.UNAVAILABLE -> "$name · Proxy not detected"
         ModuleStatus.ERROR -> "$name Error"
@@ -587,8 +609,11 @@ private fun formatStatusLine(
 private fun PrivacyDnsTab(
     config: PrivacyConfig,
     runtime: PrivacyRuntimeState,
+    dnsLog: List<com.example.privacy.DnsQueryLogEntry>,
     onSetDnsEnabled: (Boolean) -> Unit,
     onSetDnsStrictMode: (Boolean) -> Unit,
+    onSetBlockLeakBypasses: (Boolean) -> Unit,
+    onClearDnsLog: () -> Unit,
     onAddBlockedDomain: (String) -> String?,
     onRemoveBlockedDomain: (String) -> Unit,
     onAddPresetDomains: (String, Collection<String>) -> Unit,
@@ -698,6 +723,31 @@ private fun PrivacyDnsTab(
                             checked = config.dnsStrictMode,
                             onCheckedChange = onSetDnsStrictMode,
                             modifier = Modifier.testTag("dns_strict_mode_switch"),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Block DoT, TCP-53 & QUIC Leaks",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Closes port 853, TCP port 53, and UDP 443 (${runtime.leakBypassDrops} blocked) so apps cannot bypass DoH.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = config.blockLeakBypasses,
+                            onCheckedChange = onSetBlockLeakBypasses,
+                            modifier = Modifier.testTag("dns_block_leaks_switch"),
                         )
                     }
                     Spacer(modifier = Modifier.height(12.dp))
@@ -941,6 +991,15 @@ private fun PrivacyDnsTab(
                 }
             }
         }
+        item(key = "dns_live_log") {
+            DnsQueryLogCard(
+                entries = dnsLog,
+                blockedDomains = config.blockedDomains,
+                onAddBlockedDomain = onAddBlockedDomain,
+                onRemoveBlockedDomain = onRemoveBlockedDomain,
+                onClearLog = onClearDnsLog,
+            )
+        }
     }
 }
 
@@ -950,6 +1009,7 @@ private fun PrivacyProxyTab(
     description: String,
     enabled: Boolean,
     proxyStrictMode: Boolean,
+    blockLeakBypasses: Boolean,
     host: String,
     port: Int,
     status: ModuleStatus,
@@ -965,8 +1025,15 @@ private fun PrivacyProxyTab(
     isProbing: Boolean,
     testTagPrefix: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
+    useBuiltInTor: Boolean? = null,
+    bootstrapPercent: Int = 0,
+    bootstrapSummary: String = "",
+    isBuiltInRunning: Boolean = false,
+    onToggleUseBuiltIn: ((Boolean) -> Unit)? = null,
+    onRequestNewIdentity: (() -> Unit)? = null,
     onToggleEnabled: (Boolean) -> Unit,
     onToggleStrictMode: (Boolean) -> Unit,
+    onToggleBlockLeakBypasses: (Boolean) -> Unit,
     onSaveEndpoint: (String, String) -> Boolean,
     onProbe: () -> Unit,
     onOpenOrGetApp: () -> Unit,
@@ -1083,11 +1150,116 @@ private fun PrivacyProxyTab(
                             modifier = Modifier.testTag("${testTagPrefix}_strict_mode_switch"),
                         )
                     }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Block Non-DNS UDP & QUIC Leaks",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Rejects non-LAN UDP (except port 53) since SOCKS5 proxies only carry TCP.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = blockLeakBypasses,
+                            onCheckedChange = onToggleBlockLeakBypasses,
+                            modifier = Modifier.testTag("${testTagPrefix}_block_leaks_switch"),
+                        )
+                    }
                 }
             }
         }
 
-        item(key = "${testTagPrefix}_companion_card") {
+        if (onToggleUseBuiltIn != null && useBuiltInTor != null) {
+            item(key = "${testTagPrefix}_builtin_card") {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Built-in Tor (Recommended)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Bundled native Tor daemon inside NetSwitch—no Orbot needed. Turn off to use an external proxy.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = useBuiltInTor,
+                                onCheckedChange = onToggleUseBuiltIn,
+                                modifier = Modifier.testTag("${testTagPrefix}_use_builtin_switch"),
+                            )
+                        }
+
+                        if (useBuiltInTor && isBuiltInRunning && bootstrapPercent < 100) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            LinearProgressIndicator(
+                                progress = { (bootstrapPercent.coerceIn(0, 100)) / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .testTag("${testTagPrefix}_bootstrap_progress"),
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val detailText = if (bootstrapSummary.isNotBlank()) {
+                                "Bootstrapping Tor $bootstrapPercent% · $bootstrapSummary"
+                            } else {
+                                "Bootstrapping Tor $bootstrapPercent%…"
+                            }
+                            Text(
+                                text = detailText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+
+                        if (useBuiltInTor && enabled && onRequestNewIdentity != null) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = onRequestNewIdentity,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("${testTagPrefix}_new_identity_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "New Tor Identity",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(text = "New Tor Identity")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (useBuiltInTor != true) {
+            item(key = "${testTagPrefix}_companion_card") {
             Card(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1212,6 +1384,7 @@ private fun PrivacyProxyTab(
                     }
                 }
             }
+        }
         }
     }
 }

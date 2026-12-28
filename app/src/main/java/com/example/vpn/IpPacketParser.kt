@@ -31,6 +31,8 @@ object IpPacketParser {
     const val TCP_RST = 0x04
     const val TCP_PSH = 0x08
     const val TCP_ACK = 0x10
+    // Keeps IPv4 (20+20) and IPv6 (40+20) TCP packets safely inside a 1500-byte TUN MTU
+    const val MAX_TCP_SEGMENT_PAYLOAD = 1400
 
     data class ParsedIpPacket(
         val version: Int,
@@ -210,9 +212,10 @@ object IpPacketParser {
         payload: ByteArray,
         payloadLength: Int,
     ): ByteArray {
+        val safeLen = payloadLength.coerceIn(0, payload.size)
         val isIpv6 = srcIp.size == 16 && dstIp.size == 16
         val ipHeaderLen = if (isIpv6) IPV6_HEADER_LEN else 20
-        val udpLen = 8 + payloadLength
+        val udpLen = 8 + safeLen
         val totalLength = ipHeaderLen + udpLen
         val out = ByteArray(totalLength)
 
@@ -226,8 +229,8 @@ object IpPacketParser {
         writeUShort(out, ipHeaderLen + 2, dstPort)
         writeUShort(out, ipHeaderLen + 4, udpLen)
         writeUShort(out, ipHeaderLen + 6, 0)
-        if (payloadLength > 0) {
-            System.arraycopy(payload, 0, out, ipHeaderLen + 8, payloadLength)
+        if (safeLen > 0) {
+            System.arraycopy(payload, 0, out, ipHeaderLen + 8, safeLen)
         }
         val udpChecksum = computeTransportChecksum(srcIp, dstIp, PROTO_UDP, out, ipHeaderLen, udpLen)
         writeUShort(out, ipHeaderLen + 6, if (udpChecksum == 0) 0xFFFF else udpChecksum)
@@ -245,10 +248,12 @@ object IpPacketParser {
         windowSize: Int = 65535,
         payload: ByteArray? = null,
         payloadLength: Int = 0,
+        payloadOffset: Int = 0,
     ): ByteArray {
+        val safeLen = if (payload == null) 0 else payloadLength.coerceIn(0, (payload.size - payloadOffset).coerceAtLeast(0))
         val isIpv6 = srcIp.size == 16 && dstIp.size == 16
         val ipHeaderLen = if (isIpv6) IPV6_HEADER_LEN else 20
-        val tcpLen = 20 + payloadLength
+        val tcpLen = 20 + safeLen
         val totalLength = ipHeaderLen + tcpLen
         val out = ByteArray(totalLength)
 
@@ -267,8 +272,8 @@ object IpPacketParser {
         writeUShort(out, ipHeaderLen + 14, windowSize)
         writeUShort(out, ipHeaderLen + 16, 0) // checksum placeholder
         writeUShort(out, ipHeaderLen + 18, 0) // urgent pointer
-        if (payload != null && payloadLength > 0) {
-            System.arraycopy(payload, 0, out, ipHeaderLen + 20, payloadLength)
+        if (payload != null && safeLen > 0) {
+            System.arraycopy(payload, payloadOffset, out, ipHeaderLen + 20, safeLen)
         }
         val tcpChecksum = computeTransportChecksum(srcIp, dstIp, PROTO_TCP, out, ipHeaderLen, tcpLen)
         writeUShort(out, ipHeaderLen + 16, tcpChecksum)
@@ -564,8 +569,10 @@ object IpPacketParser {
     }
 
     fun copyPayload(buffer: ByteArray, packet: ParsedIpPacket): ByteArray {
-        return if (packet.payloadLength > 0) {
-            buffer.copyOfRange(packet.payloadOffset, packet.payloadOffset + packet.payloadLength)
+        val start = packet.payloadOffset
+        val end = start + packet.payloadLength
+        return if (packet.payloadLength > 0 && start >= 0 && end <= buffer.size) {
+            buffer.copyOfRange(start, end)
         } else {
             ByteArray(0)
         }

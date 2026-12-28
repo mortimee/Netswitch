@@ -32,6 +32,7 @@ import com.example.data.RulesRepository
 import com.example.data.TrafficEventEntity
 import com.example.privacy.DohDnsResolver
 import com.example.privacy.DomainBlocklistMatcher
+import com.example.privacy.EmbeddedTorController
 import com.example.privacy.ModuleStatus
 import com.example.privacy.PrivacyConfig
 import com.example.privacy.PrivacyStatusManager
@@ -53,6 +54,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 class AppNetworkVpnService : VpnService() {
@@ -61,10 +63,16 @@ class AppNetworkVpnService : VpnService() {
     private var quotaMonitorJob: Job? = null
     private var standbyHealthJob: Job? = null
     private val quotaTriggerLock = Any()
+    private val tunnelLock = Any()
 
+    @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+    @Volatile
     private var forwarder: TunPacketForwarder? = null
+    @Volatile
     private var lastSignature: String? = null
+    @Volatile
+    private var lastPrivacyProbeSignature: String? = null
     private val reloadTrigger = MutableStateFlow(0)
     @Volatile
     private var intentionalStop = false
@@ -100,7 +108,7 @@ class AppNetworkVpnService : VpnService() {
                             delay(SCREEN_OFF_DEBOUNCE_MS)
                             if (!isScreenInteractive) {
                                 lastSignature = null
-                                reloadTrigger.value += 1
+                                reloadTrigger.update { it + 1 }
                             }
                         }
                     }
@@ -112,7 +120,7 @@ class AppNetworkVpnService : VpnService() {
                     isScreenInteractive = true
                     if (wasOff && EnforcementPrefs.isScreenOffLockdownEnabled(this@AppNetworkVpnService)) {
                         lastSignature = null
-                        reloadTrigger.value += 1
+                        reloadTrigger.update { it + 1 }
                     }
                 }
             }
@@ -123,7 +131,7 @@ class AppNetworkVpnService : VpnService() {
             if (tunInterface == null || forwarder?.isHealthy() != true) {
                 VpnStatusManager.recordSelfHeal(now)
                 lastSignature = null
-                reloadTrigger.value += 1
+                reloadTrigger.update { it + 1 }
             }
         }
     }
@@ -157,7 +165,7 @@ class AppNetworkVpnService : VpnService() {
                 lastSignature = null
                 serviceScope.launch {
                     refreshInstalledPackageCache()
-                    reloadTrigger.value += 1
+                    reloadTrigger.update { it + 1 }
                 }
             }
         }
@@ -175,7 +183,7 @@ class AppNetworkVpnService : VpnService() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         isScreenInteractive = pm?.isInteractive ?: true
         VpnStatusManager.updateWatchdogHeartbeat(EnforcementPrefs.getLastWatchdogHeartbeat(this))
-        refreshInstalledPackageCache()
+        serviceScope.launch { refreshInstalledPackageCache() }
         createNotificationChannel()
         registerPackageReceiver()
         registerStandbyHealthReceiver()
@@ -198,7 +206,7 @@ class AppNetworkVpnService : VpnService() {
         }
         if (intent?.action == ACTION_RELOAD_RULES) {
             lastSignature = null
-            reloadTrigger.value += 1
+            reloadTrigger.update { it + 1 }
             return START_STICKY
         }
         if (intent == null && !EnforcementPrefs.isShieldDesired(this)) {
@@ -236,7 +244,7 @@ class AppNetworkVpnService : VpnService() {
             }
         } else {
             lastSignature = null
-            reloadTrigger.value += 1
+            reloadTrigger.update { it + 1 }
         }
         startQuotaMonitorIfNeeded()
         startStandbyHealthMonitorIfNeeded()
@@ -256,6 +264,7 @@ class AppNetworkVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        intentionalStop = true
         unregisterPackageReceiver()
         unregisterStandbyHealthReceiver()
         teardownTunnel()
@@ -269,8 +278,10 @@ class AppNetworkVpnService : VpnService() {
         screenOffDebounceJob = null
         proxyProbeJob?.cancel()
         proxyProbeJob = null
+        lastPrivacyProbeSignature = null
         verifiedTorProxy = null
         verifiedI2pProxy = null
+        EmbeddedTorController.stop()
         serviceScope.cancel()
         PrivacyStatusManager.markServiceStopped()
         VpnStatusManager.updateServiceRunning(running = false)
@@ -293,13 +304,15 @@ class AppNetworkVpnService : VpnService() {
         standbyHealthJob = null
         proxyProbeJob?.cancel()
         proxyProbeJob = null
+        lastPrivacyProbeSignature = null
         verifiedTorProxy = null
         verifiedI2pProxy = null
+        EmbeddedTorController.stop()
         teardownTunnel()
         PrivacyStatusManager.markServiceStopped()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
@@ -365,9 +378,11 @@ class AppNetworkVpnService : VpnService() {
             append(privacyConfig.dnsEnabled).append('|')
             append(privacyConfig.dnsStrictMode).append('|')
             append(privacyConfig.proxyStrictMode).append('|')
+            append(privacyConfig.blockLeakBypasses).append('|')
             append(privacyConfig.blockedDomains.sorted().joinToString(",")).append('|')
             append(privacyConfig.activeDohUrl).append('|')
             append(privacyConfig.torEnabled).append('|')
+            append(privacyConfig.torUseBuiltIn).append('|')
             append(privacyConfig.torHost).append(':').append(privacyConfig.torPort).append('|')
             append(privacyConfig.i2pEnabled).append('|')
             append(privacyConfig.i2pHost).append(':').append(privacyConfig.i2pPort).append('|')
@@ -432,7 +447,13 @@ class AppNetworkVpnService : VpnService() {
             return
         }
 
-        tunInterface = established
+        synchronized(tunnelLock) {
+            if (intentionalStop) {
+                runCatching { established.close() }
+                return
+            }
+            tunInterface = established
+        }
         VpnStatusManager.updateServiceRunning(running = true, error = null)
         applyUnderlyingNetworks(netState)
         val domainMatcher = DomainBlocklistMatcher(privacyConfig.blockedDomains)
@@ -466,6 +487,11 @@ class AppNetworkVpnService : VpnService() {
         val killSwitchProvider: () -> Boolean = {
             privacyConfig.proxyStrictMode && (privacyConfig.torEnabled || privacyConfig.i2pEnabled)
         }
+        val blockDnsBypassActive = privacyConfig.blockLeakBypasses && dohResolver != null
+        val nonDnsUdpBlockedProvider: () -> Boolean = {
+            privacyConfig.blockLeakBypasses && (privacyConfig.torEnabled || privacyConfig.i2pEnabled) &&
+                (privacyConfig.proxyStrictMode || verifiedTorProxy != null || verifiedI2pProxy != null)
+        }
 
         val newForwarder = TunPacketForwarder(
             vpnService = this,
@@ -483,7 +509,7 @@ class AppNetworkVpnService : VpnService() {
                         VpnStatusManager.recordSelfHeal()
                         delay(500L)
                         lastSignature = null
-                        reloadTrigger.value += 1
+                        reloadTrigger.update { it + 1 }
                     }
                 }
             },
@@ -500,11 +526,22 @@ class AppNetworkVpnService : VpnService() {
             ipBlocklistMatcher = ipMatcher,
             dohDnsResolver = dohResolver,
             dnsStrictMode = privacyConfig.dnsStrictMode,
+            blockDnsBypass = blockDnsBypassActive,
             socksProxyProvider = proxyProvider,
             isProxyKillSwitchBlocking = killSwitchProvider,
+            isNonDnsUdpProxyLeakBlocked = nonDnsUdpBlockedProvider,
         )
-        forwarder = newForwarder
-        newForwarder.start()
+        val started = synchronized(tunnelLock) {
+            if (intentionalStop || tunInterface !== established) {
+                newForwarder.stop()
+                false
+            } else {
+                forwarder = newForwarder
+                newForwarder.start()
+                true
+            }
+        }
+        if (!started) return
 
         val summary = buildNotificationSummary(
             rules = rules,
@@ -526,9 +563,53 @@ class AppNetworkVpnService : VpnService() {
     }
 
     private fun updatePrivacyStatusAndProbe(config: PrivacyConfig) {
+        val probeSig = buildString {
+            append(config.dnsEnabled).append('|')
+            append(config.dnsProvider.id).append('|')
+            append(config.activeDohUrl).append('|')
+            append(config.torEnabled).append('|')
+            append(config.torUseBuiltIn).append('|')
+            append(config.torHost).append(':').append(config.torPort).append('|')
+            append(config.i2pEnabled).append('|')
+            append(config.i2pHost).append(':').append(config.i2pPort)
+        }
         val torPkg = ProxyAppDetector.findInstalledPackage(this, ProxyAppDetector.TOR_PACKAGES)
         val i2pPkg = ProxyAppDetector.findInstalledPackage(this, ProxyAppDetector.I2P_PACKAGES)
         val dohError = if (config.dnsEnabled) PrivacyValidators.validateDohUrl(config.activeDohUrl) else null
+
+        if (probeSig == lastPrivacyProbeSignature) {
+            PrivacyStatusManager.update {
+                it.copy(
+                    dnsStatus = when {
+                        !config.dnsEnabled -> ModuleStatus.STOPPED
+                        dohError != null -> ModuleStatus.ERROR
+                        else -> ModuleStatus.ACTIVE
+                    },
+                    dnsStatusDetail = when {
+                        !config.dnsEnabled -> "Stopped"
+                        dohError != null -> dohError
+                        else -> "Active · ${config.dnsProvider.displayName}"
+                    },
+                    torAppInstalled = torPkg != null,
+                    torAppPackage = torPkg,
+                    i2pAppInstalled = i2pPkg != null,
+                    i2pAppPackage = i2pPkg,
+                )
+            }
+            if (config.torEnabled && config.torUseBuiltIn && !EmbeddedTorController.isRunning()) {
+                EmbeddedTorController.start(
+                    context = this,
+                    onReady = { host, port ->
+                        verifiedTorProxy = SocksProxyTarget(host, port, isTor = true)
+                    },
+                    onStopped = {
+                        verifiedTorProxy = null
+                    },
+                )
+            }
+            return
+        }
+        lastPrivacyProbeSignature = probeSig
 
         PrivacyStatusManager.update {
             it.copy(
@@ -544,8 +625,23 @@ class AppNetworkVpnService : VpnService() {
                 },
                 torAppInstalled = torPkg != null,
                 torAppPackage = torPkg,
-                torStatus = if (!config.torEnabled) ModuleStatus.STOPPED else ModuleStatus.CHECKING,
-                torStatusDetail = if (!config.torEnabled) "Stopped" else "Checking ${config.torHost}:${config.torPort}...",
+                torStatus = when {
+                    !config.torEnabled -> ModuleStatus.STOPPED
+                    config.torUseBuiltIn && verifiedTorProxy != null -> ModuleStatus.ACTIVE
+                    config.torUseBuiltIn -> ModuleStatus.CHECKING
+                    else -> ModuleStatus.CHECKING
+                },
+                torStatusDetail = when {
+                    !config.torEnabled -> "Stopped"
+                    config.torUseBuiltIn && verifiedTorProxy != null ->
+                        "Active · Built-in Tor (${verifiedTorProxy?.host}:${verifiedTorProxy?.port})"
+                    config.torUseBuiltIn -> if (it.torBootstrapPercent in 1..99) {
+                        it.torStatusDetail
+                    } else {
+                        "Starting built-in Tor..."
+                    }
+                    else -> "Checking ${config.torHost}:${config.torPort}..."
+                },
                 i2pAppInstalled = i2pPkg != null,
                 i2pAppPackage = i2pPkg,
                 i2pStatus = if (!config.i2pEnabled) ModuleStatus.STOPPED else ModuleStatus.CHECKING,
@@ -553,15 +649,31 @@ class AppNetworkVpnService : VpnService() {
             )
         }
 
+        if (config.torEnabled && config.torUseBuiltIn) {
+            EmbeddedTorController.start(
+                context = this,
+                onReady = { host, port ->
+                    verifiedTorProxy = SocksProxyTarget(host, port, isTor = true)
+                },
+                onStopped = {
+                    verifiedTorProxy = null
+                },
+            )
+        } else {
+            EmbeddedTorController.stop()
+            if (!config.torEnabled) {
+                verifiedTorProxy = null
+            }
+        }
+
         proxyProbeJob?.cancel()
-        if (!config.torEnabled && !config.i2pEnabled) {
-            verifiedTorProxy = null
-            verifiedI2pProxy = null
+        if ((!config.torEnabled || config.torUseBuiltIn) && !config.i2pEnabled) {
+            if (!config.i2pEnabled) verifiedI2pProxy = null
             return
         }
 
         proxyProbeJob = serviceScope.launch {
-            if (config.torEnabled) {
+            if (config.torEnabled && !config.torUseBuiltIn) {
                 val res = Socks5ProxyClient.probeSocks5(config.torHost, config.torPort)
                 verifiedTorProxy = if (res.reachable) SocksProxyTarget(config.torHost, config.torPort, isTor = true) else null
                 PrivacyStatusManager.update {
@@ -575,7 +687,7 @@ class AppNetworkVpnService : VpnService() {
                         torLastLatencyMs = if (res.reachable) res.latencyMs else 0L,
                     )
                 }
-            } else {
+            } else if (!config.torEnabled) {
                 verifiedTorProxy = null
             }
 
@@ -628,10 +740,15 @@ class AppNetworkVpnService : VpnService() {
         for (target in capturedTargets) {
             if (target.packageName == packageName) continue
             try {
-                packageManager.getPackageInfo(target.packageName, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.getPackageInfo(target.packageName, PackageManager.PackageInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.getPackageInfo(target.packageName, 0)
+                }
                 builder.addAllowedApplication(target.packageName)
                 addedCount++
-            } catch (_: PackageManager.NameNotFoundException) {
+            } catch (_: Exception) {
             }
         }
         if (addedCount == 0) {
@@ -706,7 +823,13 @@ class AppNetworkVpnService : VpnService() {
                 @Suppress("DEPRECATION")
                 PackageManager.GET_UNINSTALLED_PACKAGES
             }
-            val all = packageManager.getInstalledApplications(flags)
+            val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getInstalledApplications(flags)
+            }
+            val all = installedApps
                 .filter { it.packageName != packageName }
             cachedInstalledPackages = all.map { it.packageName }.toSet()
             cachedSystemPackages = all.filter {
@@ -729,14 +852,21 @@ class AppNetworkVpnService : VpnService() {
                 if (tunInterface == null || forwarder?.isHealthy() != true) {
                     VpnStatusManager.recordSelfHeal(now)
                     lastSignature = null
-                    reloadTrigger.value += 1
+                    reloadTrigger.update { it + 1 }
                 }
             }
         }
     }
 
     private suspend fun autoBlockNewlyInstalledApp(pkg: String) {
-        val appInfo = runCatching { packageManager.getApplicationInfo(pkg, 0) }.getOrNull() ?: return
+        val appInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(pkg, 0)
+            }
+        }.getOrNull() ?: return
         val label = runCatching { packageManager.getApplicationLabel(appInfo).toString() }
             .getOrDefault(pkg)
             .ifBlank { pkg }
@@ -789,10 +919,16 @@ class AppNetworkVpnService : VpnService() {
     }
 
     private fun teardownTunnel() {
-        forwarder?.stop()
-        forwarder = null
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+        val oldForwarder: TunPacketForwarder?
+        val oldTun: ParcelFileDescriptor?
+        synchronized(tunnelLock) {
+            oldForwarder = forwarder
+            forwarder = null
+            oldTun = tunInterface
+            tunInterface = null
+        }
+        oldForwarder?.stop()
+        runCatching { oldTun?.close() }
     }
 
     private fun startQuotaMonitorIfNeeded() {

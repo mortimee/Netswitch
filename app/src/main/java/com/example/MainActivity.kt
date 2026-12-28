@@ -535,6 +535,12 @@ fun NetSwitchRootScreen(
                                         privacyViewModel.setTorEnabled(enabled)
                                     }
                                 },
+                                onSetTorUseBuiltIn = { useBuiltIn ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setTorUseBuiltIn(useBuiltIn)
+                                    }
+                                },
+                                onRequestNewTorIdentity = privacyViewModel::requestNewTorIdentity,
                                 onSetDnsEnabled = { enabled ->
                                     viewModel.runProtectedAction {
                                         privacyViewModel.setDnsEnabled(enabled)
@@ -555,16 +561,66 @@ fun NetSwitchRootScreen(
                                         privacyViewModel.setProxyStrictMode(enabled)
                                     }
                                 },
-                                onAddBlockedDomain = privacyViewModel::addBlockedDomain,
-                                onRemoveBlockedDomain = privacyViewModel::removeBlockedDomain,
-                                onAddPresetDomains = privacyViewModel::addPresetBlockedDomains,
-                                onSelectDnsProvider = privacyViewModel::selectDnsProvider,
-                                onSaveCustomDohUrl = privacyViewModel::saveCustomDohUrl,
+                                onSetBlockLeakBypasses = { enabled ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.setBlockLeakBypasses(enabled)
+                                    }
+                                },
+                                onClearDnsLog = {
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.clearDnsLog()
+                                    }
+                                },
+                                onAddBlockedDomain = { domain ->
+                                    if (securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                                        viewModel.openUnlockDialog()
+                                        "Unlock firewall to modify blocked domains."
+                                    } else {
+                                        privacyViewModel.addBlockedDomain(domain)
+                                    }
+                                },
+                                onRemoveBlockedDomain = { domain ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.removeBlockedDomain(domain)
+                                    }
+                                },
+                                onAddPresetDomains = { label, domains ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.addPresetBlockedDomains(label, domains)
+                                    }
+                                },
+                                onSelectDnsProvider = { provider ->
+                                    viewModel.runProtectedAction {
+                                        privacyViewModel.selectDnsProvider(provider)
+                                    }
+                                },
+                                onSaveCustomDohUrl = { url ->
+                                    if (securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                                        viewModel.openUnlockDialog()
+                                        "Unlock firewall to change DNS resolver."
+                                    } else {
+                                        privacyViewModel.saveCustomDohUrl(url)
+                                    }
+                                },
                                 onTestDohResolver = privacyViewModel::testDohResolver,
-                                onSaveTorEndpoint = privacyViewModel::saveTorEndpoint,
+                                onSaveTorEndpoint = { host, port ->
+                                    if (securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                                        viewModel.openUnlockDialog()
+                                        false
+                                    } else {
+                                        privacyViewModel.saveTorEndpoint(host, port)
+                                    }
+                                },
                                 onProbeTorProxy = privacyViewModel::probeTorProxy,
                                 onOpenOrGetTorApp = privacyViewModel::openOrGetTorApp,
-                                onSaveI2pEndpoint = privacyViewModel::saveI2pEndpoint,
+                                onSaveI2pEndpoint = { host, port ->
+                                    if (securityState.hasFirewallPassword && securityState.isFirewallLocked) {
+                                        viewModel.openUnlockDialog()
+                                        false
+                                    } else {
+                                        privacyViewModel.saveI2pEndpoint(host, port)
+                                    }
+                                },
                                 onProbeI2pProxy = privacyViewModel::probeI2pProxy,
                                 onOpenOrGetI2pApp = privacyViewModel::openOrGetI2pApp,
                                 onDismissMessage = privacyViewModel::clearMessage,

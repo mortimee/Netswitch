@@ -6,11 +6,15 @@ import com.example.data.NetworkMode
 import com.example.data.RulesBackupManager
 import com.example.data.RulesBackupPayload
 import com.example.data.RulesBackupPrivacySettings
+import com.example.privacy.DnsQueryOutcome
 import com.example.privacy.DohDnsResolver
 import com.example.privacy.DomainBlocklistMatcher
+import com.example.privacy.LeakBlockReason
+import com.example.privacy.LeakGuard
 import com.example.privacy.PrivacyStatusManager
 import com.example.privacy.PrivacyValidators
 import com.example.privacy.Socks5ProxyClient
+import com.example.privacy.TorBootstrapParser
 import com.example.vpn.CaptureDisposition
 import com.example.vpn.VpnStatusManager
 import org.junit.Assert.assertArrayEquals
@@ -250,5 +254,171 @@ class PrivacyEngineTest {
         val legacyEncoded = RulesBackupManager.encode(RulesBackupPayload(exportedAtMs = 1_700_000_000_000L, privacy = null))
         val legacyDecoded = RulesBackupManager.decode(legacyEncoded).getOrThrow()
         assertNull(legacyDecoded.privacy)
+
+        val disabledLeakPayload = payload.copy(
+            privacy = payload.privacy!!.copy(blockLeakBypasses = false),
+        )
+        val disabledLeakDecoded = RulesBackupManager.decode(RulesBackupManager.encode(disabledLeakPayload)).getOrThrow()
+        assertFalse(disabledLeakDecoded.privacy!!.blockLeakBypasses)
+
+        val legacyPrivacyJson = encoded.replace("    \"blockLeakBypasses\": true,\n", "")
+        val legacyPrivacyDecoded = RulesBackupManager.decode(legacyPrivacyJson).getOrThrow()
+        assertTrue(legacyPrivacyDecoded.privacy!!.blockLeakBypasses)
+
+        val externalTorPayload = payload.copy(
+            privacy = payload.privacy.copy(torUseBuiltIn = false),
+        )
+        val externalTorDecoded = RulesBackupManager.decode(RulesBackupManager.encode(externalTorPayload)).getOrThrow()
+        assertFalse(externalTorDecoded.privacy!!.torUseBuiltIn)
+
+        val legacyTorJson = encoded.replace("    \"torUseBuiltIn\": true,\n", "")
+        val legacyTorDecoded = RulesBackupManager.decode(legacyTorJson).getOrThrow()
+        assertTrue(legacyTorDecoded.privacy!!.torUseBuiltIn)
+    }
+
+    @Test
+    fun torBootstrapParser_parsesProgressAndSummarySafely() {
+        val mid = TorBootstrapParser.parse(
+            """NOTICE BOOTSTRAP PROGRESS=50 TAG=loading_descriptors SUMMARY="Loading relay descriptors"""",
+        )
+        assertNotNull(mid)
+        assertEquals(50, mid!!.percent)
+        assertEquals("Loading relay descriptors", mid.summary)
+
+        val done = TorBootstrapParser.parse("""250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=100 TAG=done SUMMARY="Done"""")
+        assertNotNull(done)
+        assertEquals(100, done!!.percent)
+        assertEquals("Done", done.summary)
+
+        val noSummary = TorBootstrapParser.parse("NOTICE BOOTSTRAP PROGRESS=15 TAG=handshake")
+        assertNotNull(noSummary)
+        assertEquals(15, noSummary!!.percent)
+        assertEquals("", noSummary.summary)
+
+        assertNull(TorBootstrapParser.parse(null))
+        assertNull(TorBootstrapParser.parse(""))
+        assertNull(TorBootstrapParser.parse("NOTICE NO_PROGRESS_HERE"))
+    }
+
+    @Test
+    fun leakGuard_blocksDotTcp53QuicAndNonDnsUdpWithoutTouchingLanOrPort53() {
+        assertEquals(LeakBlockReason.DNS_TCP_BYPASS, LeakGuard.evaluateTcpLeak(53, isLan = false, blockDnsBypass = true))
+        assertEquals(LeakBlockReason.DOT_BYPASS, LeakGuard.evaluateTcpLeak(853, isLan = false, blockDnsBypass = true))
+        assertEquals(LeakBlockReason.NONE, LeakGuard.evaluateTcpLeak(443, isLan = false, blockDnsBypass = true))
+        assertEquals(LeakBlockReason.NONE, LeakGuard.evaluateTcpLeak(853, isLan = true, blockDnsBypass = true))
+        assertEquals(LeakBlockReason.NONE, LeakGuard.evaluateTcpLeak(853, isLan = false, blockDnsBypass = false))
+
+        assertEquals(
+            LeakBlockReason.QUIC_BYPASS,
+            LeakGuard.evaluateUdpLeak(443, isLan = false, blockDnsBypass = true, blockNonDnsUdpForProxy = false),
+        )
+        assertEquals(
+            LeakBlockReason.NON_DNS_UDP_PROXY_LEAK,
+            LeakGuard.evaluateUdpLeak(123, isLan = false, blockDnsBypass = false, blockNonDnsUdpForProxy = true),
+        )
+        assertEquals(
+            LeakBlockReason.NONE,
+            LeakGuard.evaluateUdpLeak(53, isLan = false, blockDnsBypass = true, blockNonDnsUdpForProxy = true),
+        )
+        assertEquals(
+            LeakBlockReason.NONE,
+            LeakGuard.evaluateUdpLeak(443, isLan = true, blockDnsBypass = true, blockNonDnsUdpForProxy = true),
+        )
+    }
+
+    @Test
+    fun dnsLog_recordsNewestFirstBoundsSizeAndCapturesBlockedDohLookups() {
+        PrivacyStatusManager.clearDnsLog()
+        assertTrue(PrivacyStatusManager.dnsLog.value.isEmpty())
+
+        val resolver = DohDnsResolver(
+            dohUrlProvider = { "https://invalid.local/dns-query" },
+            domainBlocklistMatcher = DomainBlocklistMatcher(listOf("tracker.test")),
+        )
+        resolver.resolve(DohDnsResolver.buildTestQuery("api.tracker.test", txId = 0x2222), appName = "Browser")
+
+        val afterBlocked = PrivacyStatusManager.dnsLog.value
+        assertEquals(1, afterBlocked.size)
+        assertEquals("api.tracker.test", afterBlocked.first().domain)
+        assertEquals("Browser", afterBlocked.first().appName)
+        assertEquals(DnsQueryOutcome.BLOCKED, afterBlocked.first().outcome)
+
+        repeat(160) { idx ->
+            PrivacyStatusManager.recordDnsLog("host$idx.example.com", "App", DnsQueryOutcome.ALLOWED, latencyMs = 15L)
+        }
+        val capped = PrivacyStatusManager.dnsLog.value
+        assertEquals(150, capped.size)
+        assertEquals("host159.example.com", capped.first().domain)
+
+        PrivacyStatusManager.clearDnsLog()
+        assertTrue(PrivacyStatusManager.dnsLog.value.isEmpty())
+    }
+
+    @Test
+    fun ipPacketParser_segmentsTcpPayloadWithOffsetAndClampsInvalidBounds() {
+        val src = byteArrayOf(10, 215.toByte(), 173.toByte(), 1)
+        val dst = byteArrayOf(1, 1, 1, 1)
+        val fullPayload = ByteArray(3500) { idx -> (idx and 0xFF).toByte() }
+
+        val chunk1 = com.example.vpn.IpPacketParser.buildTcpPacket(
+            srcIp = src,
+            dstIp = dst,
+            srcPort = 443,
+            dstPort = 51234,
+            seqNum = 100L,
+            ackNum = 1L,
+            flags = com.example.vpn.IpPacketParser.TCP_ACK or com.example.vpn.IpPacketParser.TCP_PSH,
+            payload = fullPayload,
+            payloadLength = com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD,
+            payloadOffset = 0,
+        )
+        val chunk2 = com.example.vpn.IpPacketParser.buildTcpPacket(
+            srcIp = src,
+            dstIp = dst,
+            srcPort = 443,
+            dstPort = 51234,
+            seqNum = 100L + com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD,
+            ackNum = 1L,
+            flags = com.example.vpn.IpPacketParser.TCP_ACK or com.example.vpn.IpPacketParser.TCP_PSH,
+            payload = fullPayload,
+            payloadLength = com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD,
+            payloadOffset = com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD,
+        )
+        // Both segments must stay well under the 1500-byte TUN MTU
+        assertTrue(chunk1.size <= 1500)
+        assertTrue(chunk2.size <= 1500)
+
+        val p1 = com.example.vpn.IpPacketParser.parse(chunk1, chunk1.size)!!
+        val p2 = com.example.vpn.IpPacketParser.parse(chunk2, chunk2.size)!!
+        assertEquals(com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD, p1.payloadLength)
+        assertArrayEquals(
+            fullPayload.copyOfRange(0, com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD),
+            com.example.vpn.IpPacketParser.copyPayload(chunk1, p1),
+        )
+        assertArrayEquals(
+            fullPayload.copyOfRange(
+                com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD,
+                com.example.vpn.IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD * 2,
+            ),
+            com.example.vpn.IpPacketParser.copyPayload(chunk2, p2),
+        )
+
+        // Mismatched/truncated buffer must safely return empty instead of throwing
+        assertEquals(0, com.example.vpn.IpPacketParser.copyPayload(ByteArray(10), p1).size)
+
+        // Oversized payloadLength / payloadOffset must clamp safely without crashing
+        val clamped = com.example.vpn.IpPacketParser.buildTcpPacket(
+            srcIp = src,
+            dstIp = dst,
+            srcPort = 443,
+            dstPort = 51234,
+            seqNum = 1L,
+            ackNum = 1L,
+            flags = com.example.vpn.IpPacketParser.TCP_ACK,
+            payload = ByteArray(10),
+            payloadLength = 9999,
+            payloadOffset = 50,
+        )
+        assertEquals(40, clamped.size)
     }
 }

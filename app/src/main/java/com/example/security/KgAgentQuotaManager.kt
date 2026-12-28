@@ -300,7 +300,13 @@ class KgAgentQuotaManager(private val context: Context) {
                     @Suppress("DEPRECATION")
                     PackageManager.GET_UNINSTALLED_PACKAGES
                 }
-                pm.getInstalledApplications(flags).forEach { info ->
+                val installedList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(flags.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getInstalledApplications(flags)
+                }
+                installedList.forEach { info ->
                     val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
                     if (KgAgentBlocker.isKgAgent(info.packageName, label)) {
                         found.add(info.packageName)

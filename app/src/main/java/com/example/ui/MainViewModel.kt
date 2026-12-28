@@ -1047,7 +1047,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 customDohUrl = p.customDohUrl,
                                 dnsStrictMode = p.dnsStrictMode,
                                 proxyStrictMode = p.proxyStrictMode,
+                                blockLeakBypasses = p.blockLeakBypasses,
                                 blockedDomains = p.blockedDomains.sorted(),
+                                torUseBuiltIn = p.torUseBuiltIn,
                                 torHost = p.torHost,
                                 torPort = p.torPort,
                                 i2pHost = p.i2pHost,
@@ -1094,63 +1096,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val customSet = payload.customHardBlockedPackages.toSet()
                 val normalizedIpSet = IpBlocklistMatcher.normalizeEntries(payload.blockedIpEntries).toSet()
-                withContext(Dispatchers.IO) {
-                    EnforcementPrefs.setWhitelistMode(app, payload.settings.isWhitelistMode)
-                    EnforcementPrefs.setBlockUnlistedSystemOnMobileEnabled(
-                        app,
-                        payload.settings.blockUnlistedSystemOnMobile,
-                    )
-                    EnforcementPrefs.setKgAgentHardBlockEnabled(
-                        app,
-                        payload.settings.kgAgentHardBlockEnabled,
-                    )
-                    EnforcementPrefs.setAutoRestartOnBootEnabled(
-                        app,
-                        payload.settings.autoRestartOnBootEnabled,
-                    )
-                    EnforcementPrefs.setScreenOffLockdownEnabled(
-                        app,
-                        payload.settings.screenOffLockdownEnabled,
-                    )
-                    EnforcementPrefs.setAutoBlockNewAppsEnabled(
-                        app,
-                        payload.settings.autoBlockNewAppsEnabled,
-                    )
-                    EnforcementPrefs.setCustomHardBlockedPackages(app, customSet)
-                    EnforcementPrefs.setBlockedIpEntries(app, normalizedIpSet)
-                    payload.privacy?.let { p ->
-                        val cleanedDomains = p.blockedDomains
-                            .mapNotNull { PrivacyValidators.normalizeDomain(it) }
-                            .toSet()
-                        EnforcementPrefs.savePrivacyConfig(
+                var restoredDomainCount = 0
+                val applyResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        // Commit atomic SQLite rule replacement FIRST so preferences are never left half-applied on DB error
+                        rulesRepository.replaceAllRules(payload.rules)
+                        if (payload.settings.kgAgentHardBlockEnabled) {
+                            rulesRepository.ensureKgAgentHardBlockRules(
+                                installedAppsFlow.value,
+                                customSet,
+                            )
+                        }
+
+                        EnforcementPrefs.setWhitelistMode(app, payload.settings.isWhitelistMode)
+                        EnforcementPrefs.setBlockUnlistedSystemOnMobileEnabled(
                             app,
-                            PrivacyConfig(
-                                torEnabled = p.torEnabled,
-                                dnsEnabled = p.dnsEnabled,
-                                i2pEnabled = p.i2pEnabled,
-                                dnsProvider = DnsProvider.fromId(p.dnsProviderId),
-                                customDohUrl = p.customDohUrl,
-                                dnsStrictMode = p.dnsStrictMode,
-                                proxyStrictMode = p.proxyStrictMode,
-                                blockedDomains = cleanedDomains,
-                                torHost = p.torHost,
-                                torPort = p.torPort,
-                                i2pHost = p.i2pHost,
-                                i2pPort = p.i2pPort,
-                            ),
+                            payload.settings.blockUnlistedSystemOnMobile,
                         )
-                    }
-
-                    val quotaSnap = kgQuotaManager.setDailyLimitBytes(payload.settings.kgAgentDailyLimitBytes)
-                    VpnStatusManager.updateKgAgentQuota(quotaSnap)
-
-                    rulesRepository.replaceAllRules(payload.rules)
-                    if (payload.settings.kgAgentHardBlockEnabled) {
-                        rulesRepository.ensureKgAgentHardBlockRules(
-                            installedAppsFlow.value,
-                            customSet,
+                        EnforcementPrefs.setKgAgentHardBlockEnabled(
+                            app,
+                            payload.settings.kgAgentHardBlockEnabled,
                         )
+                        EnforcementPrefs.setAutoRestartOnBootEnabled(
+                            app,
+                            payload.settings.autoRestartOnBootEnabled,
+                        )
+                        EnforcementPrefs.setScreenOffLockdownEnabled(
+                            app,
+                            payload.settings.screenOffLockdownEnabled,
+                        )
+                        EnforcementPrefs.setAutoBlockNewAppsEnabled(
+                            app,
+                            payload.settings.autoBlockNewAppsEnabled,
+                        )
+                        EnforcementPrefs.setCustomHardBlockedPackages(app, customSet)
+                        EnforcementPrefs.setBlockedIpEntries(app, normalizedIpSet)
+                        payload.privacy?.let { p ->
+                            val cleanedDomains = p.blockedDomains
+                                .mapNotNull { PrivacyValidators.normalizeDomain(it) }
+                                .toSet()
+                            restoredDomainCount = cleanedDomains.size
+                            val safeDohUrl = if (PrivacyValidators.validateDohUrl(p.customDohUrl) == null) {
+                                p.customDohUrl.trim()
+                            } else {
+                                ""
+                            }
+                            val safeTor = PrivacyValidators.validateProxyEndpoint(p.torHost, p.torPort.toString())
+                                ?: (PrivacyConfig.DEFAULT_LOCAL_HOST to PrivacyConfig.DEFAULT_TOR_SOCKS_PORT)
+                            val safeI2p = PrivacyValidators.validateProxyEndpoint(p.i2pHost, p.i2pPort.toString())
+                                ?: (PrivacyConfig.DEFAULT_LOCAL_HOST to PrivacyConfig.DEFAULT_I2P_SOCKS_PORT)
+                            EnforcementPrefs.savePrivacyConfig(
+                                app,
+                                PrivacyConfig(
+                                    torEnabled = p.torEnabled,
+                                    dnsEnabled = p.dnsEnabled,
+                                    i2pEnabled = p.i2pEnabled,
+                                    dnsProvider = DnsProvider.fromId(p.dnsProviderId),
+                                    customDohUrl = safeDohUrl,
+                                    dnsStrictMode = p.dnsStrictMode,
+                                    proxyStrictMode = p.proxyStrictMode,
+                                    blockLeakBypasses = p.blockLeakBypasses,
+                                    blockedDomains = cleanedDomains,
+                                    torUseBuiltIn = p.torUseBuiltIn,
+                                    torHost = safeTor.first,
+                                    torPort = safeTor.second,
+                                    i2pHost = safeI2p.first,
+                                    i2pPort = safeI2p.second,
+                                ),
+                            )
+                        }
+
+                        val quotaSnap = kgQuotaManager.setDailyLimitBytes(payload.settings.kgAgentDailyLimitBytes)
+                        VpnStatusManager.updateKgAgentQuota(quotaSnap)
                     }
+                }
+
+                applyResult.onFailure { err ->
+                    bannerMessageFlow.value =
+                        "Restore failed: ${err.message ?: "Unable to apply backup safely."}"
+                    return@launch
                 }
 
                 isWhitelistModeFlow.value = payload.settings.isWhitelistMode
@@ -1166,8 +1190,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 AppNetworkVpnService.reloadRulesIfRunning(app)
-                val domainCount = payload.privacy?.blockedDomains?.size ?: 0
-                val privacySuffix = if (payload.privacy != null) " & $domainCount DNS rules" else ""
+                val privacySuffix = if (payload.privacy != null) " & $restoredDomainCount DNS rules" else ""
                 bannerMessageFlow.value =
                     "Restored ${payload.rules.size} rules, ${customSet.size} hard-blocked apps, ${normalizedIpSet.size} IP rules$privacySuffix."
             }

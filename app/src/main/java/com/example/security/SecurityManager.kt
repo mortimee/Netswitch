@@ -4,6 +4,8 @@ import android.content.Context
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 class SecurityManager(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -42,7 +44,17 @@ class SecurityManager(context: Context) {
         val salt = prefs.getString(KEY_FIREWALL_SALT, null) ?: return false
         val expectedHash = prefs.getString(KEY_FIREWALL_HASH, null) ?: return false
         if (salt.isEmpty() || expectedHash.isEmpty()) return false
-        return verifySaltedHash(salt, expectedHash, input)
+        val valid = verifySaltedHash(salt, expectedHash, input)
+        // Transparently migrate any legacy single-pass SHA-256 password hash to PBKDF2 on unlock
+        if (valid && !expectedHash.startsWith(PBKDF2_PREFIX)) {
+            val upgradedSalt = generateSaltHex()
+            val upgradedHash = hashWithSalt(upgradedSalt, input)
+            prefs.edit()
+                .putString(KEY_FIREWALL_SALT, upgradedSalt)
+                .putString(KEY_FIREWALL_HASH, upgradedHash)
+                .commit()
+        }
+        return valid
     }
 
     fun clearFirewallPassword() {
@@ -59,6 +71,11 @@ class SecurityManager(context: Context) {
         private const val KEY_INSTALL_UNLOCKED = "install_unlocked"
         private const val KEY_FIREWALL_SALT = "firewall_password_salt"
         private const val KEY_FIREWALL_HASH = "firewall_password_hash"
+
+        private const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
+        private const val PBKDF2_PREFIX = "pbkdf2_sha256$"
+        private const val PBKDF2_ITERATIONS = 120_000
+        private const val PBKDF2_KEY_BITS = 256
 
         private const val ACTIVATION_SALT = "netswitch-install-salt"
         private const val ACTIVATION_CODE_HASH =
@@ -79,16 +96,41 @@ class SecurityManager(context: Context) {
         }
 
         fun hashWithSalt(salt: String, secret: String): String {
+            return derivePbkdf2Hash(salt, secret, PBKDF2_ITERATIONS)
+        }
+
+        fun hashLegacySha256(salt: String, secret: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
             val payload = "$salt:$secret".toByteArray(StandardCharsets.UTF_8)
             return digest.digest(payload).toHexString()
         }
 
-        fun verifySaltedHash(salt: String, expectedHashHex: String, input: String): Boolean {
-            val candidateHex = hashWithSalt(salt, input)
-            val candidateBytes = candidateHex.lowercase().toByteArray(StandardCharsets.UTF_8)
-            val expectedBytes = expectedHashHex.lowercase().toByteArray(StandardCharsets.UTF_8)
+        fun verifySaltedHash(salt: String, expectedHash: String, input: String): Boolean {
+            val candidate = if (expectedHash.startsWith(PBKDF2_PREFIX)) {
+                val parts = expectedHash.split('$')
+                if (parts.size != 3) return false
+                val iterations = parts[1].toIntOrNull()?.takeIf { it in 10_000..1_000_000 } ?: return false
+                derivePbkdf2Hash(salt, input, iterations)
+            } else {
+                hashLegacySha256(salt, input)
+            }
+            val candidateBytes = candidate.lowercase().toByteArray(StandardCharsets.UTF_8)
+            val expectedBytes = expectedHash.lowercase().toByteArray(StandardCharsets.UTF_8)
             return MessageDigest.isEqual(candidateBytes, expectedBytes)
+        }
+
+        private fun derivePbkdf2Hash(salt: String, secret: String, iterations: Int): String {
+            val chars = secret.toCharArray()
+            val saltBytes = salt.toByteArray(StandardCharsets.UTF_8)
+            val spec = PBEKeySpec(chars, saltBytes, iterations, PBKDF2_KEY_BITS)
+            return try {
+                val factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM)
+                val derived = factory.generateSecret(spec).encoded
+                "$PBKDF2_PREFIX$iterations$${derived.toHexString()}"
+            } finally {
+                spec.clearPassword()
+                chars.fill('\u0000')
+            }
         }
 
         private fun ByteArray.toHexString(): String {

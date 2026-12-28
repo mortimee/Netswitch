@@ -33,16 +33,23 @@ class DohDnsResolver(
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
 
-    fun resolve(queryPacket: ByteArray): ByteArray? {
+    fun resolve(queryPacket: ByteArray, appName: String = ""): ByteArray? {
         if (queryPacket.size < DNS_HEADER_SIZE) return null
 
+        val queriedDomain = extractQueriedDomain(queryPacket)
+
         // Block matching domains immediately with NXDOMAIN before touching cache or network
-        if (!domainBlocklistMatcher.isEmpty) {
-            val domain = extractQueriedDomain(queryPacket)
-            if (domainBlocklistMatcher.isBlocked(domain)) {
-                PrivacyStatusManager.recordDnsBlocked()
-                return buildErrorResponse(queryPacket, RCODE_NXDOMAIN)
+        if (!domainBlocklistMatcher.isEmpty && domainBlocklistMatcher.isBlocked(queriedDomain)) {
+            PrivacyStatusManager.recordDnsBlocked()
+            if (queriedDomain != null) {
+                PrivacyStatusManager.recordDnsLog(
+                    domain = queriedDomain,
+                    appName = appName,
+                    outcome = DnsQueryOutcome.BLOCKED,
+                    latencyMs = 0L,
+                )
             }
+            return buildErrorResponse(queryPacket, RCODE_NXDOMAIN)
         }
 
         val urlString = dohUrlProvider().trim()
@@ -60,6 +67,14 @@ class DohDnsResolver(
                     reply[0] = txId0
                     reply[1] = txId1
                     PrivacyStatusManager.recordDnsSuccess(latencyMs = 0L, cacheHit = true)
+                    if (queriedDomain != null) {
+                        PrivacyStatusManager.recordDnsLog(
+                            domain = queriedDomain,
+                            appName = appName,
+                            outcome = DnsQueryOutcome.CACHED,
+                            latencyMs = 0L,
+                        )
+                    }
                     return reply
                 } else {
                     cache.remove(cacheKey)
@@ -78,6 +93,14 @@ class DohDnsResolver(
 
         if (responseBody == null || responseBody.size < DNS_HEADER_SIZE) {
             PrivacyStatusManager.recordDnsError()
+            if (queriedDomain != null) {
+                PrivacyStatusManager.recordDnsLog(
+                    domain = queriedDomain,
+                    appName = appName,
+                    outcome = DnsQueryOutcome.ERROR,
+                    latencyMs = latencyMs,
+                )
+            }
             return null
         }
 
@@ -96,6 +119,14 @@ class DohDnsResolver(
         reply[0] = txId0
         reply[1] = txId1
         PrivacyStatusManager.recordDnsSuccess(latencyMs = latencyMs, cacheHit = false)
+        if (queriedDomain != null) {
+            PrivacyStatusManager.recordDnsLog(
+                domain = queriedDomain,
+                appName = appName,
+                outcome = DnsQueryOutcome.ALLOWED,
+                latencyMs = latencyMs,
+            )
+        }
         return reply
     }
 
@@ -155,7 +186,10 @@ class DohDnsResolver(
                 out.write(dnsPayload)
                 out.flush()
             }
-            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                runCatching { connection.errorStream?.close() }
+                return null
+            }
             connection.inputStream.use { input ->
                 val out = ByteArrayOutputStream(512)
                 val buf = ByteArray(1024)
