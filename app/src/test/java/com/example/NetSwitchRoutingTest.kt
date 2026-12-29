@@ -677,6 +677,70 @@ class NetSwitchRoutingTest {
         return (sum.inv() and 0xFFFFL).toInt()
     }
 
+    @Test
+    fun shouldUseDisallowedCaptureMode_activatesForAllWholeDeviceModes() {
+        assertTrue(
+            VpnStatusManager.shouldUseDisallowedCaptureMode(
+                isWhitelistMode = true,
+                panicFreezeActive = false,
+                screenOffLockdownActive = false,
+                enforceIpBlocklist = false,
+                enforcePrivacyEngine = false,
+            ),
+        )
+        assertTrue(
+            VpnStatusManager.shouldUseDisallowedCaptureMode(
+                isWhitelistMode = false,
+                panicFreezeActive = false,
+                screenOffLockdownActive = false,
+                enforceIpBlocklist = false,
+                enforcePrivacyEngine = true,
+            ),
+        )
+        assertTrue(
+            VpnStatusManager.shouldUseDisallowedCaptureMode(
+                isWhitelistMode = false,
+                panicFreezeActive = true,
+                screenOffLockdownActive = false,
+                enforceIpBlocklist = false,
+                enforcePrivacyEngine = false,
+            ),
+        )
+        assertEquals(
+            false,
+            VpnStatusManager.shouldUseDisallowedCaptureMode(
+                isWhitelistMode = false,
+                panicFreezeActive = false,
+                screenOffLockdownActive = false,
+                enforceIpBlocklist = false,
+                enforcePrivacyEngine = false,
+            ),
+        )
+    }
+
+    @Test
+    fun mobileOnlyApp_isBlockedFromWifiLeakWhenCellularHandleUnavailable() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.mobileonly",
+                appName = "MobileApp",
+                mode = NetworkMode.MOBILE_ONLY.storageKey,
+            ),
+        )
+        val wifiAndMobileNoHandle = DeviceNetworkState(
+            wifiConnected = true,
+            mobileConnected = true,
+            cellularNetworkHandle = null,
+        )
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = wifiAndMobileNoHandle,
+            forceBlockKgAgent = false,
+        )
+        assertEquals(1, captured.size)
+        assertEquals(CaptureDisposition.BLOCK_WRONG_NETWORK, captured.first().disposition)
+    }
+
     private fun verifyPseudoHeaderOnesComplement(
         srcIp: ByteArray,
         dstIp: ByteArray,

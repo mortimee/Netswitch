@@ -168,6 +168,23 @@ object VpnStatusManager {
         return if (ordered.isEmpty()) null else ordered.toTypedArray()
     }
 
+    /**
+     * Uses Android's `addDisallowedApplication` (capture-all-except-bypassed) mode whenever
+     * whole-device enforcement is active so newly installed, hidden, system, and shared-UID
+     * apps can never slip past `addAllowedApplication` lists or hit binder/UID limits.
+     */
+    fun shouldUseDisallowedCaptureMode(
+        isWhitelistMode: Boolean,
+        panicFreezeActive: Boolean,
+        screenOffLockdownActive: Boolean,
+        enforceIpBlocklist: Boolean,
+        enforcePrivacyEngine: Boolean,
+    ): Boolean = isWhitelistMode ||
+        panicFreezeActive ||
+        screenOffLockdownActive ||
+        enforceIpBlocklist ||
+        enforcePrivacyEngine
+
     fun computeCapturedTargets(
         rules: List<AppRuleEntity>,
         networkState: DeviceNetworkState,
@@ -321,7 +338,7 @@ object VpnStatusManager {
                                 )
                             }
                         }
-                        networkState.cellularNetworkHandle == null && !networkState.mobileConnected -> {
+                        networkState.cellularNetworkHandle == null && (networkState.wifiConnected || !networkState.mobileConnected) -> {
                             if (seenPackages.add(rule.packageName)) {
                                 targets.add(
                                     CapturedAppTarget(

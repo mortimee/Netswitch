@@ -62,6 +62,8 @@ class TunPacketForwarder(
     private val socksProxyProvider: (() -> SocksProxyTarget?)? = null,
     private val isProxyKillSwitchBlocking: () -> Boolean = { false },
     private val isNonDnsUdpProxyLeakBlocked: () -> Boolean = { false },
+    private val captureAllByDefault: Boolean = false,
+    private val defaultDenyUnknownPackages: Boolean = false,
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
@@ -1101,6 +1103,28 @@ class TunPacketForwarder(
                 if (pkgs != null) {
                     for (pkg in pkgs) {
                         targetsByPackage[pkg]?.let { return it }
+                    }
+                    // Whole-device disallowed mode caught a newly installed or hidden package
+                    if (captureAllByDefault && pkgs.isNotEmpty()) {
+                        val pkg = pkgs.first()
+                        val isHardBlocked = KgAgentBlocker.isKgAgentPackage(pkg)
+                        if (isHardBlocked || defaultDenyUnknownPackages) {
+                            return CapturedAppTarget(
+                                packageName = pkg,
+                                appName = if (isHardBlocked) KgAgentBlocker.displayNameFor(pkg) else pkg,
+                                mode = NetworkMode.BLOCKED,
+                                disposition = CaptureDisposition.BLOCK_OFFLINE,
+                                allowLan = false,
+                                isHardBlockedKgAgent = isHardBlocked,
+                            )
+                        }
+                        return CapturedAppTarget(
+                            packageName = pkg,
+                            appName = pkg,
+                            mode = NetworkMode.AUTO,
+                            disposition = CaptureDisposition.FORWARD_DEFAULT,
+                            allowLan = true,
+                        )
                     }
                 }
             }

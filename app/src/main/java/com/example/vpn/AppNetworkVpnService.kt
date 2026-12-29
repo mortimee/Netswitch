@@ -347,6 +347,29 @@ class AppNetworkVpnService : VpnService() {
             cachedInstalledPackages - excludedProxyPackages
         }
 
+        val enforcePrivacyEngine = validDohUrl || privacyConfig.torEnabled || privacyConfig.i2pEnabled
+        val useDisallowedMode = VpnStatusManager.shouldUseDisallowedCaptureMode(
+            isWhitelistMode = isWhitelistMode,
+            panicFreezeActive = panicFreezeActive,
+            screenOffLockdownActive = screenOffActive,
+            enforceIpBlocklist = !ipMatcher.isEmpty(),
+            enforcePrivacyEngine = enforcePrivacyEngine,
+        )
+        val hardBlockedSet = if (forceBlockKgAgent) {
+            KgAgentBlocker.CANONICAL_PACKAGES + customHardBlocked
+        } else {
+            emptySet()
+        }
+        val bypassedPackages = if (panicFreezeActive) {
+            emptySet()
+        } else {
+            rules.filter { rule ->
+                rule.bypassVpn &&
+                    !(forceBlockKgAgent && KgAgentBlocker.isHardBlocked(rule.packageName, rule.appName, customHardBlocked)) &&
+                    rule.packageName !in hardBlockedSet
+            }.map { it.packageName }.toSet()
+        }
+
         val capturedTargets = VpnStatusManager.computeCapturedTargets(
             rules = rules,
             networkState = netState,
@@ -360,7 +383,7 @@ class AppNetworkVpnService : VpnService() {
             screenOffLockdown = screenOffLockdownEnabled,
             isScreenOff = !isScreenInteractive,
             enforceIpBlocklist = !ipMatcher.isEmpty(),
-            enforcePrivacyEngine = validDohUrl || privacyConfig.torEnabled || privacyConfig.i2pEnabled,
+            enforcePrivacyEngine = enforcePrivacyEngine,
         ).filterNot { it.packageName in excludedProxyPackages }
         val cellularAvailable = netState.cellularNetworkHandle != null
         VpnStatusManager.updateRuleSummary(
@@ -370,6 +393,9 @@ class AppNetworkVpnService : VpnService() {
         )
 
         val signature = buildString {
+            append(useDisallowedMode).append('|')
+            append(bypassedPackages.sorted().joinToString(",")).append('|')
+            append(excludedProxyPackages.sorted().joinToString(",")).append('|')
             append(forceBlockKgAgent).append('|')
             append(isWhitelistMode).append('|')
             append(blockUnlistedSystemOnMobile).append('|')
@@ -411,17 +437,33 @@ class AppNetworkVpnService : VpnService() {
 
         var established: ParcelFileDescriptor? = null
         var attempt = 0
+        var ipv6FallbackUsed = false
         while (established == null && attempt < 3 && !intentionalStop) {
-            val builder = createTunnelBuilder(capturedTargets, includeIpv6 = true)
+            val builder = createTunnelBuilder(
+                capturedTargets = capturedTargets,
+                includeIpv6 = true,
+                useDisallowedMode = useDisallowedMode,
+                excludedProxyPackages = excludedProxyPackages,
+                bypassedPackages = bypassedPackages,
+            )
             established = try {
                 builder.establish()
             } catch (_: Exception) {
                 null
             }
-            if (established == null) {
-                val ipv4Builder = createTunnelBuilder(capturedTargets, includeIpv6 = false)
+            // Only fall back to IPv4-only on the final attempt so transient errors never silently drop IPv6 filtering
+            if (established == null && attempt == 2) {
+                val ipv4Builder = createTunnelBuilder(
+                    capturedTargets = capturedTargets,
+                    includeIpv6 = false,
+                    useDisallowedMode = useDisallowedMode,
+                    excludedProxyPackages = excludedProxyPackages,
+                    bypassedPackages = bypassedPackages,
+                )
                 established = try {
-                    ipv4Builder.establish()
+                    ipv4Builder.establish().also {
+                        if (it != null) ipv6FallbackUsed = true
+                    }
                 } catch (e: Exception) {
                     VpnStatusManager.updateServiceRunning(running = false, error = e.message)
                     null
@@ -446,7 +488,6 @@ class AppNetworkVpnService : VpnService() {
             }
             return
         }
-
         synchronized(tunnelLock) {
             if (intentionalStop) {
                 runCatching { established.close() }
@@ -454,7 +495,10 @@ class AppNetworkVpnService : VpnService() {
             }
             tunInterface = established
         }
-        VpnStatusManager.updateServiceRunning(running = true, error = null)
+        VpnStatusManager.updateServiceRunning(
+            running = true,
+            error = if (ipv6FallbackUsed) "IPv4-only fallback active (device refused IPv6 route)" else null,
+        )
         applyUnderlyingNetworks(netState)
         val domainMatcher = DomainBlocklistMatcher(privacyConfig.blockedDomains)
         val dohResolver = if (validDohUrl || (privacyConfig.dnsEnabled && !domainMatcher.isEmpty)) {
@@ -487,10 +531,10 @@ class AppNetworkVpnService : VpnService() {
         val killSwitchProvider: () -> Boolean = {
             privacyConfig.proxyStrictMode && (privacyConfig.torEnabled || privacyConfig.i2pEnabled)
         }
-        val blockDnsBypassActive = privacyConfig.blockLeakBypasses && dohResolver != null
+        val blockDnsBypassActive = privacyConfig.blockLeakBypasses &&
+            (dohResolver != null || privacyConfig.torEnabled || privacyConfig.i2pEnabled)
         val nonDnsUdpBlockedProvider: () -> Boolean = {
-            privacyConfig.blockLeakBypasses && (privacyConfig.torEnabled || privacyConfig.i2pEnabled) &&
-                (privacyConfig.proxyStrictMode || verifiedTorProxy != null || verifiedI2pProxy != null)
+            privacyConfig.blockLeakBypasses && (privacyConfig.torEnabled || privacyConfig.i2pEnabled)
         }
 
         val newForwarder = TunPacketForwarder(
@@ -530,6 +574,8 @@ class AppNetworkVpnService : VpnService() {
             socksProxyProvider = proxyProvider,
             isProxyKillSwitchBlocking = killSwitchProvider,
             isNonDnsUdpProxyLeakBlocked = nonDnsUdpBlockedProvider,
+            captureAllByDefault = useDisallowedMode,
+            defaultDenyUnknownPackages = panicFreezeActive || isWhitelistMode || screenOffActive,
         )
         val started = synchronized(tunnelLock) {
             if (intentionalStop || tunInterface !== established) {
@@ -557,7 +603,8 @@ class AppNetworkVpnService : VpnService() {
     private fun buildExcludedProxyPackages(config: PrivacyConfig): Set<String> {
         val excluded = HashSet<String>()
         excluded.add(packageName)
-        if (config.torEnabled) excluded.addAll(ProxyAppDetector.TOR_PACKAGES)
+        // Only exclude external Orbot when built-in Tor is turned off
+        if (config.torEnabled && !config.torUseBuiltIn) excluded.addAll(ProxyAppDetector.TOR_PACKAGES)
         if (config.i2pEnabled) excluded.addAll(ProxyAppDetector.I2P_PACKAGES)
         return excluded
     }
@@ -714,6 +761,9 @@ class AppNetworkVpnService : VpnService() {
     private fun createTunnelBuilder(
         capturedTargets: List<CapturedAppTarget>,
         includeIpv6: Boolean,
+        useDisallowedMode: Boolean,
+        excludedProxyPackages: Set<String>,
+        bypassedPackages: Set<String>,
     ): Builder {
         // Note: intentionally omit allowBypass() so apps cannot call bindProcessToNetwork()
         // to circumvent firewall rules. Only explicit user BYPASS_VPN toggles exclude an app.
@@ -734,6 +784,19 @@ class AppNetworkVpnService : VpnService() {
                 .addRoute("::", 0)
                 .addDnsServer("2606:4700:4700::1111")
                 .addDnsServer("2001:4860:4860::8888")
+        }
+
+        if (useDisallowedMode) {
+            // Capture 100% of apps (including newly installed, hidden, system & shared-UID packages)
+            // except NetSwitch itself, active external proxy apps, and explicit user bypasses.
+            val disallowed = LinkedHashSet<String>()
+            disallowed.add(packageName)
+            disallowed.addAll(excludedProxyPackages)
+            disallowed.addAll(bypassedPackages)
+            for (pkg in disallowed) {
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
+            return builder
         }
 
         var addedCount = 0
