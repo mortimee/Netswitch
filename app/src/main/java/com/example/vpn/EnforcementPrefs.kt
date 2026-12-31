@@ -30,6 +30,7 @@ object EnforcementPrefs {
     private const val KEY_SCREEN_OFF_LOCKDOWN = "screen_off_lockdown_enabled"
     private const val KEY_AUTO_BLOCK_NEW_APPS = "auto_block_new_apps_enabled"
     private const val KEY_PANIC_FREEZE = "panic_freeze_active"
+    private const val KEY_PANIC_FREEZE_EXCLUDED = "panic_freeze_excluded_packages"
     private const val KEY_BLOCKED_IP_ENTRIES = "blocked_ip_cidr_entries"
     private const val KEY_LAST_WATCHDOG_CHECK_MS = "last_watchdog_check_ms"
     private const val KEY_PRIVACY_TOR_ENABLED = "privacy_tor_enabled"
@@ -103,6 +104,36 @@ object EnforcementPrefs {
 
     fun setPanicFreezeActive(context: Context, active: Boolean) {
         prefs(context).edit().putBoolean(KEY_PANIC_FREEZE, active).commit()
+    }
+
+    fun getPanicFreezeExcludedPackages(context: Context): Set<String> {
+        val raw = prefs(context).getStringSet(KEY_PANIC_FREEZE_EXCLUDED, emptySet()).orEmpty()
+        return raw.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toSet()
+    }
+
+    fun setPanicFreezeExcludedPackages(context: Context, packages: Collection<String>): Set<String> {
+        val cleaned = packages.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.toHashSet()
+        prefs(context).edit().putStringSet(KEY_PANIC_FREEZE_EXCLUDED, cleaned).commit()
+        return cleaned
+    }
+
+    fun addPanicFreezeExcludedPackages(context: Context, packageNames: Collection<String>): Set<String> {
+        val updated = HashSet(getPanicFreezeExcludedPackages(context))
+        for (pkg in packageNames) {
+            val trimmed = pkg.trim()
+            if (trimmed.isNotEmpty()) updated.add(trimmed)
+        }
+        prefs(context).edit().putStringSet(KEY_PANIC_FREEZE_EXCLUDED, updated).commit()
+        return updated
+    }
+
+    fun removePanicFreezeExcludedPackage(context: Context, packageName: String): Set<String> {
+        val normalized = packageName.trim().lowercase()
+        val updated = getPanicFreezeExcludedPackages(context)
+            .filterNot { it.lowercase() == normalized }
+            .toHashSet()
+        prefs(context).edit().putStringSet(KEY_PANIC_FREEZE_EXCLUDED, updated).commit()
+        return updated
     }
 
     fun getBlockedIpEntries(context: Context): Set<String> {

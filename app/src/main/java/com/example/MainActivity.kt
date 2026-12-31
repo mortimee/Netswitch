@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -147,7 +148,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableShowWhenLocked()
         enableTargetRefreshRate()
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         runCatching { displayManager?.registerDisplayListener(displayListener, null) }
         handleIntentExtras(intent)
@@ -659,6 +663,8 @@ fun NetSwitchRootScreen(
                                 onToggleAutoRestartOnBoot = viewModel::toggleAutoRestartOnBoot,
                                 onToggleBlockSystemOnMobile = viewModel::toggleBlockUnlistedSystemOnMobile,
                                 onTogglePanicFreeze = viewModel::togglePanicFreeze,
+                                onAddPanicFreezeExcluded = viewModel::addPanicFreezeExcludedPackages,
+                                onRemovePanicFreezeExcluded = viewModel::removePanicFreezeExcludedPackage,
                                 onToggleScreenOffLockdown = viewModel::toggleScreenOffLockdown,
                                 onToggleAutoBlockNewApps = viewModel::toggleAutoBlockNewApps,
                                 onAddBlockedIp = viewModel::addBlockedIpEntry,

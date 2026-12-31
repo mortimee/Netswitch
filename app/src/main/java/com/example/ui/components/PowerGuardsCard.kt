@@ -49,13 +49,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.InstalledAppsRepository
 import com.example.ui.AppsUiState
 import com.example.ui.theme.LocalNetSwitchColors
 
 @Composable
 fun PowerGuardsCard(
     uiState: AppsUiState,
+    appsRepository: InstalledAppsRepository? = null,
     onTogglePanicFreeze: () -> Unit,
+    onAddPanicFreezeExcluded: (Collection<String>, String?) -> Unit = { _, _ -> },
+    onRemovePanicFreezeExcluded: (String) -> Unit = {},
     onToggleScreenOffLockdown: (Boolean) -> Unit,
     onToggleAutoBlockNewApps: (Boolean) -> Unit,
     onAddBlockedIp: (String) -> String?,
@@ -64,6 +68,13 @@ fun PowerGuardsCard(
 ) {
     val semantic = LocalNetSwitchColors.current
     val panicActive = uiState.panicFreezeActive
+    val excludedPackages = remember(uiState.panicFreezeExcludedPackages) {
+        uiState.panicFreezeExcludedPackages.sortedBy { it.lowercase() }
+    }
+    var showExcludeDialog by remember { mutableStateOf(false) }
+    val appSourceList = remember(uiState.allApps, uiState.apps) {
+        uiState.allApps.ifEmpty { uiState.apps }
+    }
     val ipEntries = remember(uiState.blockedIpEntries) {
         uiState.blockedIpEntries.sorted()
     }
@@ -117,7 +128,11 @@ fun PowerGuardsCard(
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = if (panicActive) {
-                            "PANIC FREEZE ACTIVE — All apps blocked"
+                            if (excludedPackages.isNotEmpty()) {
+                                "PANIC FREEZE ACTIVE — ${excludedPackages.size} app${if (excludedPackages.size == 1) "" else "s"} excluded"
+                            } else {
+                                "PANIC FREEZE ACTIVE — All apps blocked"
+                            }
                         } else {
                             "Panic freeze • Screen-off lockdown • IP/CIDR firewall"
                         },
@@ -174,7 +189,11 @@ fun PowerGuardsCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Panic Freeze All Apps",
+                        text = if (excludedPackages.isNotEmpty()) {
+                            "Panic Freeze (Except ${excludedPackages.size})"
+                        } else {
+                            "Panic Freeze All Apps"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
@@ -182,10 +201,105 @@ fun PowerGuardsCard(
 
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Instantly freezes every app across Wi-Fi, Mobile Data, and LAN without erasing your saved rules.",
+                text = "Instantly freezes apps across Wi-Fi, Mobile Data, and LAN without erasing your saved rules. Excluded user apps stay online.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            if (excludedPackages.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    excludedPackages.forEach { pkg ->
+                        val resolvedLabel = remember(pkg, appSourceList) {
+                            appSourceList.firstOrNull { app ->
+                                app.info.packageName.equals(pkg, ignoreCase = true) ||
+                                    app.info.memberPackages.any { it.packageName.equals(pkg, ignoreCase = true) }
+                            }?.let { app ->
+                                app.info.memberPackages.firstOrNull {
+                                    it.packageName.equals(pkg, ignoreCase = true)
+                                }?.appName ?: app.info.appName
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, semantic.allowGreen.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = resolvedLabel ?: pkg,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (resolvedLabel != null && !resolvedLabel.equals(pkg, ignoreCase = true)) {
+                                        Text(
+                                            text = pkg,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onRemovePanicFreezeExcluded(pkg) },
+                                    modifier = Modifier.testTag("remove_panic_exclude_$pkg"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove $pkg from Panic Freeze exclusions",
+                                        tint = semantic.allowGreen,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (appsRepository != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { showExcludeDialog = true },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("panic_freeze_exclude_apps_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Exclude user apps from Panic Freeze",
+                        tint = semantic.allowGreen,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (excludedPackages.isNotEmpty()) {
+                            "Exclude User Apps (${excludedPackages.size} excluded)"
+                        } else {
+                            "Exclude User Apps"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = semantic.allowGreen,
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -386,5 +500,18 @@ fun PowerGuardsCard(
                 }
             }
         }
+    }
+
+    if (showExcludeDialog && appsRepository != null) {
+        ExcludePanicFreezeAppDialog(
+            apps = appSourceList,
+            excludedPackages = uiState.panicFreezeExcludedPackages,
+            customHardBlockedPackages = uiState.customHardBlockedPackages,
+            kgAgentHardBlockEnabled = uiState.kgAgentHardBlockEnabled,
+            appsRepository = appsRepository,
+            onAddPackages = onAddPanicFreezeExcluded,
+            onRemovePackage = onRemovePanicFreezeExcluded,
+            onDismiss = { showExcludeDialog = false },
+        )
     }
 }

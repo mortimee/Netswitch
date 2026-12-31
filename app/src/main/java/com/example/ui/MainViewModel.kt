@@ -93,6 +93,7 @@ data class AppsUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
     val apps: List<AppNetworkItem> = emptyList(),
+    val allApps: List<AppNetworkItem> = emptyList(),
     val totalInstalledCount: Int = 0,
     val totalPackageCount: Int = 0,
     val userAppsCount: Int = 0,
@@ -113,6 +114,7 @@ data class AppsUiState(
     val screenOffLockdownEnabled: Boolean = false,
     val autoBlockNewAppsEnabled: Boolean = true,
     val panicFreezeActive: Boolean = false,
+    val panicFreezeExcludedPackages: Set<String> = emptySet(),
     val blockedIpEntries: Set<String> = emptySet(),
     val showSystemApps: Boolean = true,
     val searchQuery: String = "",
@@ -171,6 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val screenOffLockdownFlow = MutableStateFlow(EnforcementPrefs.isScreenOffLockdownEnabled(application))
     private val autoBlockNewAppsFlow = MutableStateFlow(EnforcementPrefs.isAutoBlockNewAppsEnabled(application))
     private val panicFreezeFlow = MutableStateFlow(EnforcementPrefs.isPanicFreezeActive(application))
+    private val panicFreezeExcludedFlow = MutableStateFlow(EnforcementPrefs.getPanicFreezeExcludedPackages(application))
     private val blockedIpEntriesFlow = MutableStateFlow(EnforcementPrefs.getBlockedIpEntries(application))
     private val showSystemAppsFlow = MutableStateFlow(prefs.getBoolean(KEY_SHOW_SYSTEM, true))
     private val bannerMessageFlow = MutableStateFlow<String?>(null)
@@ -186,6 +189,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val screenOffLockdown: Boolean,
         val autoBlockNewApps: Boolean,
         val panicFreeze: Boolean,
+        val panicFreezeExcluded: Set<String>,
         val blockedIps: Set<String>,
     )
 
@@ -193,9 +197,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         screenOffLockdownFlow,
         autoBlockNewAppsFlow,
         panicFreezeFlow,
+        panicFreezeExcludedFlow,
         blockedIpEntriesFlow,
-    ) { screenOff, autoNew, panic, blockedIps ->
-        PowerGuardUiParams(screenOff, autoNew, panic, blockedIps)
+    ) { screenOff, autoNew, panic, panicExcluded, blockedIps ->
+        PowerGuardUiParams(screenOff, autoNew, panic, panicExcluded, blockedIps)
     }
 
     private data class ProfileUiParams(
@@ -362,6 +367,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isLoading = loading,
             isRefreshing = params.enforcement.isRefreshing,
             apps = sorted,
+            allApps = items,
             totalInstalledCount = items.size,
             totalPackageCount = totalPkgCount,
             userAppsCount = userCount,
@@ -382,6 +388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             screenOffLockdownEnabled = params.enforcement.profile.powerGuards.screenOffLockdown,
             autoBlockNewAppsEnabled = params.enforcement.profile.powerGuards.autoBlockNewApps,
             panicFreezeActive = params.enforcement.profile.powerGuards.panicFreeze,
+            panicFreezeExcludedPackages = params.enforcement.profile.powerGuards.panicFreezeExcluded,
             blockedIpEntries = params.enforcement.profile.powerGuards.blockedIps,
             showSystemApps = params.showSystem,
             searchQuery = params.query,
@@ -416,6 +423,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnStatusManager.updatePowerGuardFlags(
             panicFreezeActive = panicFreezeFlow.value,
             screenOffLockdownActive = false,
+            panicFreezeExcludedCount = panicFreezeExcludedFlow.value.size,
         )
         viewModelScope.launch {
             rulesRepository.purgeSuppressedBlockedEvents()
@@ -739,19 +747,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val app = getApplication<Application>()
             EnforcementPrefs.setPanicFreezeActive(app, next)
             panicFreezeFlow.value = next
+            val excludedCount = panicFreezeExcludedFlow.value.size
             VpnStatusManager.updatePowerGuardFlags(
                 panicFreezeActive = next,
                 screenOffLockdownActive = VpnStatusManager.state.value.screenOffLockdownActive,
+                panicFreezeExcludedCount = excludedCount,
             )
             AppNetworkVpnService.reloadRulesIfRunning(app)
             bannerMessageFlow.value = if (next) {
-                "PANIC FREEZE active — all apps blocked until you unfreeze."
+                if (excludedCount > 0) {
+                    "PANIC FREEZE active — all apps blocked except $excludedCount excluded app${if (excludedCount == 1) "" else "s"}."
+                } else {
+                    "PANIC FREEZE active — all apps blocked until you unfreeze."
+                }
             } else {
                 "Panic Freeze lifted — your saved rules are active again."
             }
         }
         // Activating an emergency freeze is always instant; lifting it respects password lock
         if (next) apply() else runProtectedAction(apply)
+    }
+
+    fun addPanicFreezeExcludedPackages(
+        packageNames: Collection<String>,
+        displayLabel: String? = null,
+    ) {
+        val app = getApplication<Application>()
+        val forceBlockKg = EnforcementPrefs.isKgAgentHardBlockEnabled(app)
+        val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(app)
+        val cleaned = packageNames
+            .mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+            .filterNot { pkg ->
+                forceBlockKg && KgAgentBlocker.isHardBlocked(pkg, "", customHardBlocked)
+            }
+        if (cleaned.isEmpty()) {
+            bannerMessageFlow.value = "Hard-blocked KG Agent apps cannot be excluded from Panic Freeze."
+            return
+        }
+        runProtectedAction {
+            val updated = EnforcementPrefs.addPanicFreezeExcludedPackages(app, cleaned)
+            panicFreezeExcludedFlow.value = updated
+            VpnStatusManager.updatePowerGuardFlags(
+                panicFreezeActive = panicFreezeFlow.value,
+                screenOffLockdownActive = VpnStatusManager.state.value.screenOffLockdownActive,
+                panicFreezeExcludedCount = updated.size,
+            )
+            AppNetworkVpnService.reloadRulesIfRunning(app)
+            val label = displayLabel?.takeIf { it.isNotBlank() } ?: cleaned.first()
+            bannerMessageFlow.value = if (cleaned.size > 1) {
+                "Excluded ${cleaned.size} packages from $label during Panic Freeze."
+            } else {
+                "Excluded $label from Panic Freeze."
+            }
+        }
+    }
+
+    fun removePanicFreezeExcludedPackage(packageName: String) {
+        runProtectedAction {
+            val app = getApplication<Application>()
+            val updated = EnforcementPrefs.removePanicFreezeExcludedPackage(app, packageName)
+            panicFreezeExcludedFlow.value = updated
+            VpnStatusManager.updatePowerGuardFlags(
+                panicFreezeActive = panicFreezeFlow.value,
+                screenOffLockdownActive = VpnStatusManager.state.value.screenOffLockdownActive,
+                panicFreezeExcludedCount = updated.size,
+            )
+            AppNetworkVpnService.reloadRulesIfRunning(app)
+            bannerMessageFlow.value = "Removed $packageName from Panic Freeze exclusions."
+        }
     }
 
     fun addBlockedIpEntry(raw: String): String? {
@@ -1024,6 +1087,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .sortedBy { it.lowercase() }
                     val blockedIps = EnforcementPrefs.getBlockedIpEntries(app)
                         .sorted()
+                    val panicExcluded = EnforcementPrefs.getPanicFreezeExcludedPackages(app)
+                        .sortedBy { it.lowercase() }
                     val payload = RulesBackupPayload(
                         exportedAtMs = System.currentTimeMillis(),
                         settings = RulesBackupSettings(
@@ -1037,6 +1102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                         customHardBlockedPackages = customHardBlocked,
                         blockedIpEntries = blockedIps,
+                        panicFreezeExcludedPackages = panicExcluded,
                         rules = rules,
                         privacy = EnforcementPrefs.getPrivacyConfig(app).let { p ->
                             RulesBackupPrivacySettings(
@@ -1096,6 +1162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val customSet = payload.customHardBlockedPackages.toSet()
                 val normalizedIpSet = IpBlocklistMatcher.normalizeEntries(payload.blockedIpEntries).toSet()
+                val panicExcludedSet = payload.panicFreezeExcludedPackages.toSet()
                 var restoredDomainCount = 0
                 val applyResult = withContext(Dispatchers.IO) {
                     runCatching {
@@ -1131,6 +1198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         EnforcementPrefs.setCustomHardBlockedPackages(app, customSet)
                         EnforcementPrefs.setBlockedIpEntries(app, normalizedIpSet)
+                        EnforcementPrefs.setPanicFreezeExcludedPackages(app, panicExcludedSet)
                         payload.privacy?.let { p ->
                             val cleanedDomains = p.blockedDomains
                                 .mapNotNull { PrivacyValidators.normalizeDomain(it) }
@@ -1185,6 +1253,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 autoBlockNewAppsFlow.value = payload.settings.autoBlockNewAppsEnabled
                 customHardBlockedFlow.value = customSet
                 blockedIpEntriesFlow.value = normalizedIpSet
+                panicFreezeExcludedFlow.value = panicExcludedSet
+                VpnStatusManager.updatePowerGuardFlags(
+                    panicFreezeActive = panicFreezeFlow.value,
+                    screenOffLockdownActive = VpnStatusManager.state.value.screenOffLockdownActive,
+                    panicFreezeExcludedCount = panicExcludedSet.size,
+                )
                 if (payload.privacy != null) {
                     PrivacyStatusManager.notifyConfigRestored()
                 }

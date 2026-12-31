@@ -428,7 +428,10 @@ private fun PrivacyMainTab(
                 )
             } else {
                 Brush.radialGradient(
-                    colors = listOf(Color(0xFFFFFFFF), Color(0xFFEAF0F8)),
+                    colors = listOf(
+                        MaterialTheme.colorScheme.surfaceVariant,
+                        MaterialTheme.colorScheme.surface,
+                    ),
                 )
             }
 
@@ -763,7 +766,7 @@ private fun PrivacyDnsTab(
                         if (runtime.isTestingDns) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
-                                color = Color.White,
+                                color = MaterialTheme.colorScheme.onPrimary,
                                 strokeWidth = 2.dp,
                             )
                             Spacer(modifier = Modifier.width(8.dp))

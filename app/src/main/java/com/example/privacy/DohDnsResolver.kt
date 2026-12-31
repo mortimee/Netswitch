@@ -370,6 +370,7 @@ class DohDnsResolver(
         }
 
         private fun skipDnsName(packet: ByteArray, startOffset: Int): Int? {
+            if (startOffset < 0) return null
             var offset = startOffset
             var jumps = 0
             while (offset < packet.size && jumps < 64) {
@@ -378,6 +379,7 @@ class DohDnsResolver(
                 if ((len and 0xC0) == 0xC0) {
                     return if (offset + 2 <= packet.size) offset + 2 else null
                 }
+                if (len > 63 || offset + 1 + len > packet.size) return null
                 offset += 1 + len
                 jumps++
             }

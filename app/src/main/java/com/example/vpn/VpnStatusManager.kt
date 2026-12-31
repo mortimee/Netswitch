@@ -45,6 +45,7 @@ data class VpnRuntimeState(
     val lastHealTimestampMs: Long = 0L,
     val lastWatchdogHeartbeatMs: Long = 0L,
     val panicFreezeActive: Boolean = false,
+    val panicFreezeExcludedCount: Int = 0,
     val screenOffLockdownActive: Boolean = false,
     val activeDisplayHz: Float = 60f,
     val kgAgentQuota: KgAgentQuotaSnapshot = KgAgentQuotaSnapshot(),
@@ -95,10 +96,12 @@ object VpnStatusManager {
     fun updatePowerGuardFlags(
         panicFreezeActive: Boolean,
         screenOffLockdownActive: Boolean,
+        panicFreezeExcludedCount: Int = _state.value.panicFreezeExcludedCount,
     ) {
         _state.update {
             it.copy(
                 panicFreezeActive = panicFreezeActive,
+                panicFreezeExcludedCount = panicFreezeExcludedCount,
                 screenOffLockdownActive = screenOffLockdownActive,
             )
         }
@@ -195,6 +198,7 @@ object VpnStatusManager {
         systemPackages: Set<String> = emptySet(),
         blockUnlistedSystemOnMobile: Boolean = false,
         panicFreezeActive: Boolean = false,
+        panicFreezeExcludedPackages: Set<String> = emptySet(),
         screenOffLockdown: Boolean = false,
         isScreenOff: Boolean = false,
         enforceIpBlocklist: Boolean = false,
@@ -206,8 +210,12 @@ object VpnStatusManager {
         val bypassedPackages = HashSet<String>()
         val normalizedCustom = KgAgentBlocker.normalizeCustomPackages(customHardBlockedPackages)
 
-        // Panic Freeze: temporarily block every installed & ruled app without deleting saved rules
+        // Panic Freeze: temporarily block every installed & ruled app without deleting saved rules,
+        // except user apps explicitly excluded from Panic Freeze (hard-blocked KG Agent can never be excluded).
         if (panicFreezeActive) {
+            val excludedLower = panicFreezeExcludedPackages
+                .mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }
+                .toSet()
             val allPkgs = LinkedHashSet<String>()
             allPkgs.addAll(installedPackages)
             rules.forEach { allPkgs.add(it.packageName) }
@@ -224,6 +232,22 @@ object VpnStatusManager {
                         rule?.appName.orEmpty(),
                         normalizedCustom,
                     )
+                    val isExcluded = !isKg && pkg.trim().lowercase() in excludedLower
+                    if (isExcluded) {
+                        if ((enforceIpBlocklist || enforcePrivacyEngine) && rule?.bypassVpn != true) {
+                            targets.add(
+                                CapturedAppTarget(
+                                    packageName = pkg,
+                                    appName = rule?.appName?.takeIf { it.isNotBlank() } ?: pkg,
+                                    mode = NetworkMode.AUTO,
+                                    disposition = CaptureDisposition.FORWARD_DEFAULT,
+                                    allowLan = true,
+                                    isHardBlockedKgAgent = false,
+                                ),
+                            )
+                        }
+                        continue
+                    }
                     targets.add(
                         CapturedAppTarget(
                             packageName = pkg,

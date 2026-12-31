@@ -8,6 +8,7 @@ import com.example.vpn.IpPacketParser
 import com.example.vpn.VpnStatusManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -534,6 +535,70 @@ class NetSwitchRoutingTest {
         )
         assertEquals(2, captured.size)
         assertTrue(captured.all { it.disposition == CaptureDisposition.BLOCK_OFFLINE && !it.allowLan })
+    }
+
+    @Test
+    fun panicFreeze_excludesConfiguredUserAppsWhileBlockingOthers() {
+        val installed = setOf("com.example.whatsapp", "com.example.chat", "com.example.browser")
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = emptyList(),
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            installedPackages = installed,
+            panicFreezeActive = true,
+            panicFreezeExcludedPackages = setOf("COM.EXAMPLE.WHATSAPP"),
+        )
+        val blockedPkgs = captured.map { it.packageName }.toSet()
+        assertEquals(setOf("com.example.chat", "com.example.browser"), blockedPkgs)
+        assertTrue(captured.all { it.disposition == CaptureDisposition.BLOCK_OFFLINE && !it.allowLan })
+    }
+
+    @Test
+    fun panicFreeze_neverExcludesCanonicalOrCustomHardBlockedPackages() {
+        val kgPkg = com.example.security.KgAgentBlocker.CANONICAL_PACKAGES.first()
+        val customPkg = "com.vendor.spyware"
+        val installed = setOf(kgPkg, customPkg, "com.example.safe")
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = emptyList(),
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = true,
+            customHardBlockedPackages = setOf(customPkg),
+            installedPackages = installed,
+            panicFreezeActive = true,
+            panicFreezeExcludedPackages = setOf(kgPkg, customPkg, "com.example.safe"),
+        )
+        val blockedByPkg = captured.associateBy { it.packageName }
+        assertFalse(blockedByPkg.containsKey("com.example.safe"))
+        assertEquals(CaptureDisposition.BLOCK_OFFLINE, blockedByPkg[kgPkg]?.disposition)
+        assertTrue(blockedByPkg[kgPkg]?.isHardBlockedKgAgent == true)
+        assertEquals(CaptureDisposition.BLOCK_OFFLINE, blockedByPkg[customPkg]?.disposition)
+        assertTrue(blockedByPkg[customPkg]?.isHardBlockedKgAgent == true)
+    }
+
+    @Test
+    fun panicFreeze_excludedAppsForwardWhenPrivacyEngineOrIpBlocklistActive() {
+        val rules = listOf(
+            AppRuleEntity(
+                packageName = "com.example.bypassed",
+                appName = "Bypassed",
+                mode = NetworkMode.AUTO.storageKey,
+                bypassVpn = true,
+            ),
+        )
+        val installed = setOf("com.example.safe", "com.example.bypassed", "com.example.frozen")
+        val captured = VpnStatusManager.computeCapturedTargets(
+            rules = rules,
+            networkState = DeviceNetworkState(wifiConnected = true, mobileConnected = true),
+            forceBlockKgAgent = false,
+            installedPackages = installed,
+            panicFreezeActive = true,
+            panicFreezeExcludedPackages = setOf("com.example.safe", "com.example.bypassed"),
+            enforcePrivacyEngine = true,
+        )
+        val byPkg = captured.associateBy { it.packageName }
+        assertEquals(CaptureDisposition.FORWARD_DEFAULT, byPkg["com.example.safe"]?.disposition)
+        assertFalse(byPkg.containsKey("com.example.bypassed"))
+        assertEquals(CaptureDisposition.BLOCK_OFFLINE, byPkg["com.example.frozen"]?.disposition)
     }
 
     @Test

@@ -94,6 +94,8 @@ fun ProfilesScreen(
     onToggleAutoRestartOnBoot: (Boolean) -> Unit,
     onToggleBlockSystemOnMobile: (Boolean) -> Unit = {},
     onTogglePanicFreeze: () -> Unit = {},
+    onAddPanicFreezeExcluded: (Collection<String>, String?) -> Unit = { _, _ -> },
+    onRemovePanicFreezeExcluded: (String) -> Unit = {},
     onToggleScreenOffLockdown: (Boolean) -> Unit = {},
     onToggleAutoBlockNewApps: (Boolean) -> Unit = {},
     onAddBlockedIp: (String) -> String? = { null },
@@ -254,7 +256,10 @@ fun ProfilesScreen(
             item(key = "power_guards") {
                 PowerGuardsCard(
                     uiState = uiState,
+                    appsRepository = appsRepository,
                     onTogglePanicFreeze = onTogglePanicFreeze,
+                    onAddPanicFreezeExcluded = onAddPanicFreezeExcluded,
+                    onRemovePanicFreezeExcluded = onRemovePanicFreezeExcluded,
                     onToggleScreenOffLockdown = onToggleScreenOffLockdown,
                     onToggleAutoBlockNewApps = onToggleAutoBlockNewApps,
                     onAddBlockedIp = onAddBlockedIp,

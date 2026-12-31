@@ -67,7 +67,7 @@ class TunPacketForwarder(
 ) {
     private val running = AtomicBoolean(true)
     private val connectivityManager =
-        vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val packageManager: PackageManager = vpnService.packageManager
 
     private val targetsByPackage = capturedTargets.associateBy { it.packageName }
@@ -138,7 +138,7 @@ class TunPacketForwarder(
     private val proxyExecutor: ExecutorService? = if (socksProxyProvider != null) {
         ThreadPoolExecutor(
             0,
-            24,
+            32,
             30L,
             TimeUnit.SECONDS,
             SynchronousQueue(),
@@ -702,16 +702,20 @@ class TunPacketForwarder(
             session.connected = true
             if (proxy.isTor) PrivacyStatusManager.recordTorConnection() else PrivacyStatusManager.recordI2pConnection()
 
-            val synAck = IpPacketParser.buildTcpPacket(
-                srcIp = session.dstIpBytes,
-                dstIp = session.srcIp,
-                srcPort = session.key.dstPort,
-                dstPort = session.key.srcPort,
-                seqNum = session.mySeq,
-                ackNum = session.clientAck,
-                flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
-            )
-            session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
+            val synAck = synchronized(session) {
+                if (session.closed || !running.get()) return
+                val pkt = IpPacketParser.buildTcpPacket(
+                    srcIp = session.dstIpBytes,
+                    dstIp = session.srcIp,
+                    srcPort = session.key.dstPort,
+                    dstPort = session.key.srcPort,
+                    seqNum = session.mySeq,
+                    ackNum = session.clientAck,
+                    flags = IpPacketParser.TCP_SYN or IpPacketParser.TCP_ACK,
+                )
+                session.mySeq = (session.mySeq + 1L) and 0xFFFFFFFFL
+                pkt
+            }
             writeToTun(tunOut, synAck)
 
             val input = sock.getInputStream()
@@ -719,15 +723,17 @@ class TunPacketForwarder(
             while (running.get() && !session.closed) {
                 val n = input.read(buf)
                 if (n < 0) {
-                    val fin = IpPacketParser.buildTcpPacket(
-                        srcIp = session.dstIpBytes,
-                        dstIp = session.srcIp,
-                        srcPort = session.key.dstPort,
-                        dstPort = session.key.srcPort,
-                        seqNum = session.mySeq,
-                        ackNum = session.clientAck,
-                        flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK,
-                    )
+                    val fin = synchronized(session) {
+                        IpPacketParser.buildTcpPacket(
+                            srcIp = session.dstIpBytes,
+                            dstIp = session.srcIp,
+                            srcPort = session.key.dstPort,
+                            dstPort = session.key.srcPort,
+                            seqNum = session.mySeq,
+                            ackNum = session.clientAck,
+                            flags = IpPacketParser.TCP_FIN or IpPacketParser.TCP_ACK,
+                        )
+                    }
                     writeToTun(tunOut, fin)
                     break
                 }
@@ -736,19 +742,22 @@ class TunPacketForwarder(
                     var offset = 0
                     while (offset < n && running.get() && !session.closed) {
                         val chunkLen = minOf(IpPacketParser.MAX_TCP_SEGMENT_PAYLOAD, n - offset)
-                        val resp = IpPacketParser.buildTcpPacket(
-                            srcIp = session.dstIpBytes,
-                            dstIp = session.srcIp,
-                            srcPort = session.key.dstPort,
-                            dstPort = session.key.srcPort,
-                            seqNum = session.mySeq,
-                            ackNum = session.clientAck,
-                            flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
-                            payload = buf,
-                            payloadLength = chunkLen,
-                            payloadOffset = offset,
-                        )
-                        session.mySeq = (session.mySeq + chunkLen) and 0xFFFFFFFFL
+                        val resp = synchronized(session) {
+                            val pkt = IpPacketParser.buildTcpPacket(
+                                srcIp = session.dstIpBytes,
+                                dstIp = session.srcIp,
+                                srcPort = session.key.dstPort,
+                                dstPort = session.key.srcPort,
+                                seqNum = session.mySeq,
+                                ackNum = session.clientAck,
+                                flags = IpPacketParser.TCP_ACK or IpPacketParser.TCP_PSH,
+                                payload = buf,
+                                payloadLength = chunkLen,
+                                payloadOffset = offset,
+                            )
+                            session.mySeq = (session.mySeq + chunkLen) and 0xFFFFFFFFL
+                            pkt
+                        }
                         offset += chunkLen
                         writeToTun(tunOut, resp)
                     }
@@ -814,13 +823,19 @@ class TunPacketForwarder(
         logEvent: Boolean = true,
     ) {
         if ((packet.tcpFlags and IpPacketParser.TCP_RST) != 0) {
-            tcpSessions.remove(key)?.let { runCatching { it.channel.close() } }
+            tcpSessions.remove(key)?.let {
+                it.closed = true
+                runCatching { it.channel.close() }
+            }
             return
         }
 
         if ((packet.tcpFlags and IpPacketParser.TCP_SYN) != 0 && (packet.tcpFlags and IpPacketParser.TCP_ACK) == 0) {
             // New outbound TCP connection
-            tcpSessions.remove(key)?.let { runCatching { it.channel.close() } }
+            tcpSessions.remove(key)?.let {
+                it.closed = true
+                runCatching { it.channel.close() }
+            }
             var channel: SocketChannel? = null
             try {
                 channel = SocketChannel.open()
@@ -971,6 +986,17 @@ class TunPacketForwarder(
                                     runCatching { key.interestOps(SelectionKey.OP_READ) }
                                     sendTcpSynAck(attachment, tunOut)
                                 } else {
+                                    attachment.closed = true
+                                    val rst = IpPacketParser.buildTcpPacket(
+                                        srcIp = attachment.dstIpBytes,
+                                        dstIp = attachment.srcIp,
+                                        srcPort = attachment.key.dstPort,
+                                        dstPort = attachment.key.srcPort,
+                                        seqNum = attachment.mySeq,
+                                        ackNum = attachment.clientAck,
+                                        flags = IpPacketParser.TCP_RST or IpPacketParser.TCP_ACK,
+                                    )
+                                    writeToTun(tunOut, rst)
                                     tcpSessions.remove(attachment.key)
                                     runCatching { attachment.channel.close() }
                                 }
@@ -1090,16 +1116,21 @@ class TunPacketForwarder(
         if (capturedTargets.size == 1) return capturedTargets.first()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val uid = runCatching {
-                connectivityManager.getConnectionOwnerUid(
-                    packet.protocol,
-                    InetSocketAddress(packet.srcAddress, packet.srcPort),
-                    InetSocketAddress(packet.dstAddress, packet.dstPort),
-                )
-            }.getOrNull() ?: Process.INVALID_UID
+            val cm = connectivityManager
+            val uid = if (cm != null) {
+                runCatching {
+                    cm.getConnectionOwnerUid(
+                        packet.protocol,
+                        InetSocketAddress(packet.srcAddress, packet.srcPort),
+                        InetSocketAddress(packet.dstAddress, packet.dstPort),
+                    )
+                }.getOrNull() ?: Process.INVALID_UID
+            } else {
+                Process.INVALID_UID
+            }
 
             if (uid != Process.INVALID_UID) {
-                val pkgs = packageManager.getPackagesForUid(uid)
+                val pkgs = runCatching { packageManager.getPackagesForUid(uid) }.getOrNull()
                 if (pkgs != null) {
                     for (pkg in pkgs) {
                         targetsByPackage[pkg]?.let { return it }

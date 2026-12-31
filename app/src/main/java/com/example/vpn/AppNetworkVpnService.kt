@@ -148,8 +148,10 @@ class AppNetworkVpnService : VpnService() {
                 val customHardBlocked = EnforcementPrefs.getCustomHardBlockedPackages(this@AppNetworkVpnService)
                 if (!pkg.isNullOrBlank() && KgAgentBlocker.isHardBlockedPackage(pkg, customHardBlocked)) {
                     serviceScope.launch {
-                        if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
-                            rulesRepository.ensureKgAgentHardBlockRules(emptyList(), customHardBlocked)
+                        runCatching {
+                            if (EnforcementPrefs.isKgAgentHardBlockEnabled(this@AppNetworkVpnService)) {
+                                rulesRepository.ensureKgAgentHardBlockRules(emptyList(), customHardBlocked)
+                            }
                         }
                     }
                 } else if (action == Intent.ACTION_PACKAGE_ADDED &&
@@ -159,7 +161,7 @@ class AppNetworkVpnService : VpnService() {
                     EnforcementPrefs.isAutoBlockNewAppsEnabled(this@AppNetworkVpnService)
                 ) {
                     serviceScope.launch {
-                        autoBlockNewlyInstalledApp(pkg)
+                        runCatching { autoBlockNewlyInstalledApp(pkg) }
                     }
                 }
                 lastSignature = null
@@ -239,7 +241,19 @@ class AppNetworkVpnService : VpnService() {
                 ) { rules, netState, _ ->
                     rules to netState
                 }.collectLatest { (rules, netState) ->
-                    reconfigureTunnel(rules, netState)
+                    try {
+                        reconfigureTunnel(rules, netState)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        VpnStatusManager.updateServiceRunning(
+                            running = tunInterface != null,
+                            error = e.message ?: "Tunnel reconfiguration error — retrying",
+                        )
+                        if (!intentionalStop && EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) {
+                            EnforcementPrefs.scheduleFastRecovery(this@AppNetworkVpnService)
+                        }
+                    }
                 }
             }
         } else {
@@ -264,6 +278,7 @@ class AppNetworkVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        val wasIntentional = intentionalStop
         intentionalStop = true
         unregisterPackageReceiver()
         unregisterStandbyHealthReceiver()
@@ -286,7 +301,7 @@ class AppNetworkVpnService : VpnService() {
         PrivacyStatusManager.markServiceStopped()
         VpnStatusManager.updateServiceRunning(running = false)
         requestTileRefresh()
-        if (!intentionalStop && EnforcementPrefs.isShieldDesired(this)) {
+        if (!wasIntentional && EnforcementPrefs.isShieldDesired(this)) {
             EnforcementPrefs.scheduleFastRecovery(this)
         }
         super.onDestroy()
@@ -328,6 +343,7 @@ class AppNetworkVpnService : VpnService() {
         val isWhitelistMode = EnforcementPrefs.isWhitelistMode(this)
         val blockUnlistedSystemOnMobile = EnforcementPrefs.isBlockUnlistedSystemOnMobileEnabled(this)
         val panicFreezeActive = EnforcementPrefs.isPanicFreezeActive(this)
+        val panicFreezeExcluded = EnforcementPrefs.getPanicFreezeExcludedPackages(this)
         val screenOffLockdownEnabled = EnforcementPrefs.isScreenOffLockdownEnabled(this)
         val screenOffActive = screenOffLockdownEnabled && !isScreenInteractive
         val blockedIpEntries = EnforcementPrefs.getBlockedIpEntries(this)
@@ -335,9 +351,21 @@ class AppNetworkVpnService : VpnService() {
         val privacyConfig = EnforcementPrefs.getPrivacyConfig(this)
         val validDohUrl = privacyConfig.dnsEnabled && PrivacyValidators.validateDohUrl(privacyConfig.activeDohUrl) == null
         updatePrivacyStatusAndProbe(privacyConfig)
+        val hardBlockedSet = if (forceBlockKgAgent) {
+            KgAgentBlocker.CANONICAL_PACKAGES + customHardBlocked
+        } else {
+            emptySet()
+        }
+        val hardBlockedLower = hardBlockedSet.map { it.trim().lowercase() }.toSet()
+        val effectivePanicExcluded = panicFreezeExcluded.filterNot { pkg ->
+            val rule = rules.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }
+            pkg.trim().lowercase() in hardBlockedLower ||
+                (forceBlockKgAgent && KgAgentBlocker.isHardBlocked(pkg, rule?.appName.orEmpty(), customHardBlocked))
+        }.toSet()
         VpnStatusManager.updatePowerGuardFlags(
             panicFreezeActive = panicFreezeActive,
             screenOffLockdownActive = screenOffActive,
+            panicFreezeExcludedCount = effectivePanicExcluded.size,
         )
 
         val excludedProxyPackages = buildExcludedProxyPackages(privacyConfig)
@@ -355,13 +383,16 @@ class AppNetworkVpnService : VpnService() {
             enforceIpBlocklist = !ipMatcher.isEmpty(),
             enforcePrivacyEngine = enforcePrivacyEngine,
         )
-        val hardBlockedSet = if (forceBlockKgAgent) {
-            KgAgentBlocker.CANONICAL_PACKAGES + customHardBlocked
-        } else {
-            emptySet()
-        }
         val bypassedPackages = if (panicFreezeActive) {
-            emptySet()
+            if (!enforcePrivacyEngine && ipMatcher.isEmpty()) {
+                effectivePanicExcluded
+            } else {
+                // Keep privacy/IP-blocklist enforcement active on excluded apps unless they explicitly bypass VPN
+                val excludedLower = effectivePanicExcluded.map { it.lowercase() }.toSet()
+                rules.filter { rule ->
+                    rule.bypassVpn && rule.packageName.lowercase() in excludedLower
+                }.map { it.packageName }.toSet()
+            }
         } else {
             rules.filter { rule ->
                 rule.bypassVpn &&
@@ -380,6 +411,7 @@ class AppNetworkVpnService : VpnService() {
             systemPackages = cachedSystemPackages,
             blockUnlistedSystemOnMobile = blockUnlistedSystemOnMobile,
             panicFreezeActive = panicFreezeActive,
+            panicFreezeExcludedPackages = effectivePanicExcluded,
             screenOffLockdown = screenOffLockdownEnabled,
             isScreenOff = !isScreenInteractive,
             enforceIpBlocklist = !ipMatcher.isEmpty(),
@@ -396,6 +428,7 @@ class AppNetworkVpnService : VpnService() {
             append(useDisallowedMode).append('|')
             append(bypassedPackages.sorted().joinToString(",")).append('|')
             append(excludedProxyPackages.sorted().joinToString(",")).append('|')
+            append(effectivePanicExcluded.sorted().joinToString(",")).append('|')
             append(forceBlockKgAgent).append('|')
             append(isWhitelistMode).append('|')
             append(blockUnlistedSystemOnMobile).append('|')
@@ -537,46 +570,59 @@ class AppNetworkVpnService : VpnService() {
             privacyConfig.blockLeakBypasses && (privacyConfig.torEnabled || privacyConfig.i2pEnabled)
         }
 
-        val newForwarder = TunPacketForwarder(
-            vpnService = this,
-            tunFd = established,
-            capturedTargets = capturedTargets,
-            cellularNetwork = netState.cellularNetworkHandle,
-            onEvent = { event ->
-                serviceScope.launch {
-                    rulesRepository.recordTrafficEvent(event)
-                }
-            },
-            onReaderDied = {
-                if (!intentionalStop && EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) {
+        val newForwarder = try {
+            TunPacketForwarder(
+                vpnService = this,
+                tunFd = established,
+                capturedTargets = capturedTargets,
+                cellularNetwork = netState.cellularNetworkHandle,
+                onEvent = { event ->
                     serviceScope.launch {
-                        VpnStatusManager.recordSelfHeal()
-                        delay(500L)
-                        lastSignature = null
-                        reloadTrigger.update { it + 1 }
+                        rulesRepository.recordTrafficEvent(event)
                     }
-                }
-            },
-            onKgAgentPacketBlocked = { pkg, bytes ->
-                if (networkMonitor.state.value.isOnline) {
-                    serviceScope.launch {
-                        val snap = kgQuotaManager.recordBlockedBytes(bytes)
-                        VpnStatusManager.updateKgAgentQuota(snap)
-                        evaluateKgQuotaEnforcement(snap, triggerPackage = pkg)
+                },
+                onReaderDied = {
+                    if (!intentionalStop && EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) {
+                        serviceScope.launch {
+                            VpnStatusManager.recordSelfHeal()
+                            delay(500L)
+                            lastSignature = null
+                            reloadTrigger.update { it + 1 }
+                        }
                     }
-                }
-            },
-            isOnlineProvider = { networkMonitor.state.value.isOnline },
-            ipBlocklistMatcher = ipMatcher,
-            dohDnsResolver = dohResolver,
-            dnsStrictMode = privacyConfig.dnsStrictMode,
-            blockDnsBypass = blockDnsBypassActive,
-            socksProxyProvider = proxyProvider,
-            isProxyKillSwitchBlocking = killSwitchProvider,
-            isNonDnsUdpProxyLeakBlocked = nonDnsUdpBlockedProvider,
-            captureAllByDefault = useDisallowedMode,
-            defaultDenyUnknownPackages = panicFreezeActive || isWhitelistMode || screenOffActive,
-        )
+                },
+                onKgAgentPacketBlocked = { pkg, bytes ->
+                    if (networkMonitor.state.value.isOnline) {
+                        serviceScope.launch {
+                            val snap = kgQuotaManager.recordBlockedBytes(bytes)
+                            VpnStatusManager.updateKgAgentQuota(snap)
+                            evaluateKgQuotaEnforcement(snap, triggerPackage = pkg)
+                        }
+                    }
+                },
+                isOnlineProvider = { networkMonitor.state.value.isOnline },
+                ipBlocklistMatcher = ipMatcher,
+                dohDnsResolver = dohResolver,
+                dnsStrictMode = privacyConfig.dnsStrictMode,
+                blockDnsBypass = blockDnsBypassActive,
+                socksProxyProvider = proxyProvider,
+                isProxyKillSwitchBlocking = killSwitchProvider,
+                isNonDnsUdpProxyLeakBlocked = nonDnsUdpBlockedProvider,
+                captureAllByDefault = useDisallowedMode,
+                defaultDenyUnknownPackages = panicFreezeActive || isWhitelistMode || screenOffActive,
+            )
+        } catch (e: Exception) {
+            teardownTunnel()
+            lastSignature = null
+            VpnStatusManager.updateServiceRunning(
+                running = false,
+                error = e.message ?: "Packet engine failed to start — retrying",
+            )
+            if (!intentionalStop && EnforcementPrefs.isShieldDesired(this)) {
+                EnforcementPrefs.scheduleFastRecovery(this)
+            }
+            return
+        }
         val started = synchronized(tunnelLock) {
             if (intentionalStop || tunInterface !== established) {
                 newForwarder.stop()
@@ -594,6 +640,7 @@ class AppNetworkVpnService : VpnService() {
             enforcedNow = capturedTargets.size,
             kgAgentBlocked = forceBlockKgAgent,
             panicFreeze = panicFreezeActive,
+            panicExcludedCount = effectivePanicExcluded.size,
             screenOffActive = screenOffActive,
             blockedIpCount = ipMatcher.size,
         )
@@ -1095,10 +1142,17 @@ class AppNetworkVpnService : VpnService() {
         enforcedNow: Int,
         kgAgentBlocked: Boolean,
         panicFreeze: Boolean = false,
+        panicExcludedCount: Int = 0,
         screenOffActive: Boolean = false,
         blockedIpCount: Int = 0,
     ): String {
-        if (panicFreeze) return "PANIC FREEZE active • All apps blocked"
+        if (panicFreeze) {
+            return if (panicExcludedCount > 0) {
+                "PANIC FREEZE active • $panicExcludedCount app${if (panicExcludedCount == 1) "" else "s"} excluded"
+            } else {
+                "PANIC FREEZE active • All apps blocked"
+            }
+        }
         if (screenOffActive) return "Screen-Off Lockdown active • $enforcedNow guarded"
         val customCount = rules.size
         val ipSuffix = if (blockedIpCount > 0) " • $blockedIpCount IP rule${if (blockedIpCount == 1) "" else "s"}" else ""

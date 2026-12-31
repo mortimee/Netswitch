@@ -37,6 +37,7 @@ data class RulesBackupPayload(
     val settings: RulesBackupSettings = RulesBackupSettings(),
     val customHardBlockedPackages: List<String> = emptyList(),
     val blockedIpEntries: List<String> = emptyList(),
+    val panicFreezeExcludedPackages: List<String> = emptyList(),
     val rules: List<AppRuleEntity> = emptyList(),
     val privacy: RulesBackupPrivacySettings? = null,
 )
@@ -97,6 +98,24 @@ object RulesBackupManager {
             uniqueIps.forEachIndexed { idx, entry ->
                 sb.append("    \"").append(escapeJson(entry)).append("\"")
                 if (idx < uniqueIps.lastIndex) sb.append(",")
+                sb.append("\n")
+            }
+            sb.append("  ")
+        }
+        sb.append("],\n")
+
+        val uniquePanicExcluded = payload.panicFreezeExcludedPackages
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .sortedBy { it.lowercase() }
+
+        sb.append("  \"panicFreezeExcludedPackages\": [")
+        if (uniquePanicExcluded.isNotEmpty()) {
+            sb.append("\n")
+            uniquePanicExcluded.forEachIndexed { idx, pkg ->
+                sb.append("    \"").append(escapeJson(pkg)).append("\"")
+                if (idx < uniquePanicExcluded.lastIndex) sb.append(",")
                 sb.append("\n")
             }
             sb.append("  ")
@@ -212,6 +231,11 @@ object RulesBackupManager {
             .mapNotNull { (it as? String)?.trim()?.lowercase()?.takeIf(String::isNotEmpty) }
             .distinct()
 
+        val panicExcludedRaw = root["panicFreezeExcludedPackages"] as? List<*> ?: emptyList<Any?>()
+        val panicFreezeExcluded = panicExcludedRaw
+            .mapNotNull { (it as? String)?.trim()?.takeIf(String::isNotEmpty) }
+            .distinctBy { it.lowercase() }
+
         val rulesRaw = root["rules"] as? List<*> ?: emptyList<Any?>()
         val seenPkgs = HashSet<String>()
         val rules = ArrayList<AppRuleEntity>(rulesRaw.size)
@@ -299,6 +323,7 @@ object RulesBackupManager {
             settings = settings,
             customHardBlockedPackages = customPackages,
             blockedIpEntries = blockedIps,
+            panicFreezeExcludedPackages = panicFreezeExcluded,
             rules = rules,
             privacy = privacy,
         )

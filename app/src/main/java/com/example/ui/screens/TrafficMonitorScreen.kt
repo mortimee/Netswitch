@@ -372,6 +372,8 @@ private fun StandbyHealthStrip(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = when {
+                            vpnState.panicFreezeActive && vpnState.panicFreezeExcludedCount > 0 ->
+                                "PANIC FREEZE (${vpnState.panicFreezeExcludedCount} EXCLUDED)"
                             vpnState.panicFreezeActive -> "PANIC FREEZE ACTIVE"
                             vpnState.screenOffLockdownActive -> "Screen-Off Lockdown"
                             else -> "Standby Health"

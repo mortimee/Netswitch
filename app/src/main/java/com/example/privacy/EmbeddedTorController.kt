@@ -323,11 +323,19 @@ object EmbeddedTorController {
     }
 
     private fun startBootstrapPolling() {
-        val activeScope = scope ?: return
-        if (bootstrapJob?.isActive == true) return
-        bootstrapJob = activeScope.launch {
-            var notifiedReady = false
-            while (isActive && serviceBound) {
+        val activeScope: CoroutineScope
+        synchronized(lock) {
+            if (!serviceBound || bootstrapJob?.isActive == true) return
+            activeScope = scope ?: return
+            bootstrapJob = activeScope.launch {
+                runBootstrapPollingLoop()
+            }
+        }
+    }
+
+    private suspend fun runBootstrapPollingLoop() {
+        var notifiedReady = false
+        while (serviceBound) {
                 val svc = torService
                 val socksPort = runCatching { svc?.socksPort ?: -1 }.getOrDefault(-1)
                 val bootstrapLine = runCatching {
@@ -375,5 +383,4 @@ object EmbeddedTorController {
                 delay(1_000L)
             }
         }
-    }
 }

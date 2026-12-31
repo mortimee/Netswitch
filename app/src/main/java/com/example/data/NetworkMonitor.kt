@@ -43,7 +43,7 @@ data class DeviceNetworkState(
 class NetworkMonitor(context: Context) {
     private val appContext = context.applicationContext
     private val connectivityManager =
-        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val wifiManager =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
@@ -129,6 +129,7 @@ class NetworkMonitor(context: Context) {
     }
 
     fun start() {
+        val cm = connectivityManager ?: return
         if (started) return
         started = true
         refreshDefaultState()
@@ -138,7 +139,7 @@ class NetworkMonitor(context: Context) {
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            connectivityManager.registerNetworkCallback(wifiRequest, wifiCallback)
+            cm.registerNetworkCallback(wifiRequest, wifiCallback)
         } catch (_: Exception) {
         }
 
@@ -148,7 +149,7 @@ class NetworkMonitor(context: Context) {
                 .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
-            connectivityManager.requestNetwork(cellularRequest, cellularCallback)
+            cm.requestNetwork(cellularRequest, cellularCallback)
         } catch (_: Exception) {
             // Fallback to passive listen if CHANGE_NETWORK_STATE isn't allowed
             try {
@@ -156,13 +157,13 @@ class NetworkMonitor(context: Context) {
                     .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build()
-                connectivityManager.registerNetworkCallback(passiveCellular, cellularCallback)
+                cm.registerNetworkCallback(passiveCellular, cellularCallback)
             } catch (_: Exception) {
             }
         }
 
         try {
-            connectivityManager.registerDefaultNetworkCallback(defaultCallback)
+            cm.registerDefaultNetworkCallback(defaultCallback)
         } catch (_: Exception) {
         }
     }
@@ -170,13 +171,14 @@ class NetworkMonitor(context: Context) {
     fun stop() {
         if (!started) return
         started = false
-        runCatching { connectivityManager.unregisterNetworkCallback(wifiCallback) }
-        runCatching { connectivityManager.unregisterNetworkCallback(cellularCallback) }
-        runCatching { connectivityManager.unregisterNetworkCallback(defaultCallback) }
+        val cm = connectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(wifiCallback) }
+        runCatching { cm.unregisterNetworkCallback(cellularCallback) }
+        runCatching { cm.unregisterNetworkCallback(defaultCallback) }
     }
 
     private fun updateWifiHandle(network: Network, caps: NetworkCapabilities? = null) {
-        val resolvedCaps = caps ?: runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+        val resolvedCaps = caps ?: runCatching { connectivityManager?.getNetworkCapabilities(network) }.getOrNull()
         val linkSpeed = resolveWifiSpeed(resolvedCaps)
         val label = resolveWifiLabel(resolvedCaps)
         _state.update {
@@ -191,7 +193,7 @@ class NetworkMonitor(context: Context) {
     }
 
     private fun updateCellularHandle(network: Network) {
-        val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+        val caps = runCatching { connectivityManager?.getNetworkCapabilities(network) }.getOrNull()
         val downKbps = caps?.linkDownstreamBandwidthKbps ?: 0
         val label = when {
             downKbps >= 50_000 -> "5G / High-Speed"
@@ -209,8 +211,9 @@ class NetworkMonitor(context: Context) {
     }
 
     private fun refreshDefaultState() {
-        val activeNetwork = runCatching { connectivityManager.activeNetwork }.getOrNull()
-        val caps = activeNetwork?.let { runCatching { connectivityManager.getNetworkCapabilities(it) }.getOrNull() }
+        val cm = connectivityManager ?: return
+        val activeNetwork = runCatching { cm.activeNetwork }.getOrNull()
+        val caps = activeNetwork?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
         val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         val isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
 
@@ -255,7 +258,7 @@ class NetworkMonitor(context: Context) {
                 return rawSsid
             }
         }
-        val legacySsid = wifiManager?.connectionInfo?.ssid?.trim('"')
+        val legacySsid = runCatching { wifiManager?.connectionInfo?.ssid?.trim('"') }.getOrNull()
         return if (!legacySsid.isNullOrBlank() && legacySsid != "<unknown ssid>") {
             legacySsid
         } else {
@@ -269,7 +272,7 @@ class NetworkMonitor(context: Context) {
             val info = caps?.transportInfo as? WifiInfo
             if (info != null && info.linkSpeed > 0) return info.linkSpeed
         }
-        return wifiManager?.connectionInfo?.linkSpeed?.takeIf { it > 0 } ?: 0
+        return runCatching { wifiManager?.connectionInfo?.linkSpeed?.takeIf { it > 0 } }.getOrNull() ?: 0
     }
 
     companion object {
