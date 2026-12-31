@@ -707,6 +707,13 @@ fun NetSwitchRootScreen(
                                 events = trafficEvents,
                                 onClearLogs = viewModel::clearTrafficLogs,
                                 onTogglePanicFreeze = viewModel::togglePanicFreeze,
+                                allApps = uiState.allApps.ifEmpty { uiState.apps },
+                                panicFreezeExcludedPackages = uiState.panicFreezeExcludedPackages,
+                                customHardBlockedPackages = uiState.customHardBlockedPackages,
+                                kgAgentHardBlockEnabled = uiState.kgAgentHardBlockEnabled,
+                                appsRepository = viewModel.appsRepository,
+                                onAddPanicFreezeExcluded = viewModel::addPanicFreezeExcludedPackages,
+                                onRemovePanicFreezeExcluded = viewModel::removePanicFreezeExcludedPackage,
                             )
                         }
                     }

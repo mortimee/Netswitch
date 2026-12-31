@@ -17,14 +17,20 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.PauseCircleFilled
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -38,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
@@ -46,10 +53,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.InstalledAppsRepository
 import com.example.data.TrafficEventEntity
+import com.example.ui.AppNetworkItem
+import com.example.ui.components.ExcludePanicFreezeAppDialog
 import com.example.ui.components.formatBytesCompact
 import com.example.ui.components.formatTimeShort
 import com.example.ui.theme.LocalNetSwitchColors
@@ -61,10 +72,18 @@ fun TrafficMonitorScreen(
     events: List<TrafficEventEntity>,
     onClearLogs: () -> Unit,
     onTogglePanicFreeze: () -> Unit = {},
+    allApps: List<AppNetworkItem> = emptyList(),
+    panicFreezeExcludedPackages: Set<String> = emptySet(),
+    customHardBlockedPackages: Set<String> = emptySet(),
+    kgAgentHardBlockEnabled: Boolean = true,
+    appsRepository: InstalledAppsRepository? = null,
+    onAddPanicFreezeExcluded: (Collection<String>, String?) -> Unit = { _, _ -> },
+    onRemovePanicFreezeExcluded: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val semantic = LocalNetSwitchColors.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var showExcludeDialog by remember { mutableStateOf(false) }
     LaunchedEffect(vpnState.isRunning) {
         while (true) {
             nowMs = System.currentTimeMillis()
@@ -152,7 +171,12 @@ fun TrafficMonitorScreen(
                     StandbyHealthStrip(
                         vpnState = vpnState,
                         nowMs = nowMs,
+                        allApps = allApps,
+                        excludedPackages = panicFreezeExcludedPackages,
+                        showExcludeButton = appsRepository != null,
                         onTogglePanicFreeze = onTogglePanicFreeze,
+                        onOpenExcludeDialog = { showExcludeDialog = true },
+                        onRemoveExcluded = onRemovePanicFreezeExcluded,
                     )
                 }
             }
@@ -197,6 +221,19 @@ fun TrafficMonitorScreen(
                 }
             }
         }
+    }
+
+    if (showExcludeDialog && appsRepository != null) {
+        ExcludePanicFreezeAppDialog(
+            apps = allApps,
+            excludedPackages = panicFreezeExcludedPackages,
+            customHardBlockedPackages = customHardBlockedPackages,
+            kgAgentHardBlockEnabled = kgAgentHardBlockEnabled,
+            appsRepository = appsRepository,
+            onAddPackages = onAddPanicFreezeExcluded,
+            onRemovePackage = onRemovePanicFreezeExcluded,
+            onDismiss = { showExcludeDialog = false },
+        )
     }
 }
 
@@ -328,9 +365,17 @@ private fun TrafficEventRow(event: TrafficEventEntity) {
 private fun StandbyHealthStrip(
     vpnState: VpnRuntimeState,
     nowMs: Long,
+    allApps: List<AppNetworkItem>,
+    excludedPackages: Set<String>,
+    showExcludeButton: Boolean,
     onTogglePanicFreeze: () -> Unit,
+    onOpenExcludeDialog: () -> Unit,
+    onRemoveExcluded: (String) -> Unit,
 ) {
     val semantic = LocalNetSwitchColors.current
+    val sortedExcluded = remember(excludedPackages) {
+        excludedPackages.sortedBy { it.lowercase() }
+    }
     val uptimeLabel = if (vpnState.isRunning && vpnState.tunnelStartedAtMs > 0L) {
         formatDurationCompact((nowMs - vpnState.tunnelStartedAtMs).coerceAtLeast(0L))
     } else {
@@ -423,6 +468,90 @@ private fun StandbyHealthStrip(
                 HealthMetricPill("Self-Heals", vpnState.selfHealCount.toString(), Modifier.weight(1f))
                 HealthMetricPill("Watchdog", heartbeatLabel, Modifier.weight(1f))
                 HealthMetricPill("IP Hits", vpnState.ipBlocklistHits.toString(), Modifier.weight(1f))
+            }
+
+            if (showExcludeButton) {
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                if (sortedExcluded.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        sortedExcluded.forEach { pkg ->
+                            val resolvedLabel = remember(pkg, allApps) {
+                                allApps.firstOrNull { app ->
+                                    app.info.packageName.equals(pkg, ignoreCase = true) ||
+                                        app.info.memberPackages.any { it.packageName.equals(pkg, ignoreCase = true) }
+                                }?.let { app ->
+                                    app.info.memberPackages.firstOrNull {
+                                        it.packageName.equals(pkg, ignoreCase = true)
+                                    }?.appName ?: app.info.appName
+                                } ?: pkg
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = semantic.allowGreen.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, semantic.allowGreen.copy(alpha = 0.4f)),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(start = 10.dp),
+                                ) {
+                                    Text(
+                                        text = resolvedLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    IconButton(
+                                        onClick = { onRemoveExcluded(pkg) },
+                                        modifier = Modifier.testTag("monitor_remove_panic_exclude_$pkg"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove $resolvedLabel from Panic Freeze exclusions",
+                                            tint = semantic.allowGreen,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenExcludeDialog,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, semantic.allowGreen.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("monitor_panic_exclude_apps_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Exclude user apps from Panic Freeze",
+                        tint = semantic.allowGreen,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (sortedExcluded.isNotEmpty()) {
+                            "Exclude User Apps (${sortedExcluded.size} excluded)"
+                        } else {
+                            "Exclude User Apps"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = semantic.allowGreen,
+                    )
+                }
             }
         }
     }
