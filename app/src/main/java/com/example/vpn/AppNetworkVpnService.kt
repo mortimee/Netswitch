@@ -196,7 +196,7 @@ class AppNetworkVpnService : VpnService() {
             stopRouter(userInitiated = true)
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_REFRESH_NOTIFICATION) {
+        if (intent?.action == ACTION_REFRESH_NOTIFICATION && monitorJob != null) {
             if (VpnStatusManager.state.value.isRunning) {
                 val rt = VpnStatusManager.state.value
                 val count = rt.wifiOnlyCount + rt.mobileOnlyCount + rt.blockedCount
@@ -206,7 +206,7 @@ class AppNetworkVpnService : VpnService() {
             }
             return START_STICKY
         }
-        if (intent?.action == ACTION_RELOAD_RULES) {
+        if (intent?.action == ACTION_RELOAD_RULES && monitorJob != null) {
             lastSignature = null
             reloadTrigger.update { it + 1 }
             return START_STICKY
@@ -345,6 +345,8 @@ class AppNetworkVpnService : VpnService() {
         val panicFreezeActive = EnforcementPrefs.isPanicFreezeActive(this)
         val panicFreezeExcluded = EnforcementPrefs.getPanicFreezeExcludedPackages(this)
         val screenOffLockdownEnabled = EnforcementPrefs.isScreenOffLockdownEnabled(this)
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive = pm?.isInteractive ?: isScreenInteractive
         val screenOffActive = screenOffLockdownEnabled && !isScreenInteractive
         val blockedIpEntries = EnforcementPrefs.getBlockedIpEntries(this)
         val ipMatcher = IpBlocklistMatcher(blockedIpEntries)
@@ -376,12 +378,14 @@ class AppNetworkVpnService : VpnService() {
         }
 
         val enforcePrivacyEngine = validDohUrl || privacyConfig.torEnabled || privacyConfig.i2pEnabled
+        val blockSystemOnMobileActive = blockUnlistedSystemOnMobile && !netState.wifiConnected
         val useDisallowedMode = VpnStatusManager.shouldUseDisallowedCaptureMode(
             isWhitelistMode = isWhitelistMode,
             panicFreezeActive = panicFreezeActive,
             screenOffLockdownActive = screenOffActive,
             enforceIpBlocklist = !ipMatcher.isEmpty(),
             enforcePrivacyEngine = enforcePrivacyEngine,
+            enforceBlockUnlistedSystemOnMobile = blockSystemOnMobileActive,
         )
         val bypassedPackages = if (panicFreezeActive) {
             if (!enforcePrivacyEngine && ipMatcher.isEmpty()) {
@@ -466,8 +470,9 @@ class AppNetworkVpnService : VpnService() {
         }
         lastSignature = signature
 
-        teardownTunnel()
-
+        // Seamless TUN handoff: establish the replacement tunnel while the previous one
+        // stays active so system apps never get an unguarded bypass window during reloads
+        // or 24h carrier IP renewals.
         var established: ParcelFileDescriptor? = null
         var attempt = 0
         var ipv6FallbackUsed = false
@@ -498,20 +503,25 @@ class AppNetworkVpnService : VpnService() {
                         if (it != null) ipv6FallbackUsed = true
                     }
                 } catch (e: Exception) {
-                    VpnStatusManager.updateServiceRunning(running = false, error = e.message)
+                    VpnStatusManager.updateServiceRunning(running = tunInterface != null, error = e.message)
                     null
                 }
             }
             if (established == null) {
                 attempt++
-                if (attempt < 3) delay(700L * attempt)
+                if (attempt < 3) delay(500L * attempt)
             }
         }
 
         if (established == null) {
             val needsAuth = VpnService.prepare(this) != null
+            val stillRunning = !needsAuth && tunInterface != null && forwarder?.isHealthy() == true
+            if (!stillRunning) {
+                teardownTunnel()
+            }
+            lastSignature = null
             VpnStatusManager.updateServiceRunning(
-                running = false,
+                running = stillRunning,
                 error = if (needsAuth) "VPN authorization required" else "Tunnel busy — retrying",
             )
             if (needsAuth) {
@@ -521,13 +531,20 @@ class AppNetworkVpnService : VpnService() {
             }
             return
         }
+        val previousForwarder: TunPacketForwarder?
+        val previousTun: ParcelFileDescriptor?
         synchronized(tunnelLock) {
             if (intentionalStop) {
                 runCatching { established.close() }
                 return
             }
+            previousForwarder = forwarder
+            forwarder = null
+            previousTun = tunInterface
             tunInterface = established
         }
+        previousForwarder?.stop()
+        runCatching { previousTun?.close() }
         VpnStatusManager.updateServiceRunning(
             running = true,
             error = if (ipv6FallbackUsed) "IPv4-only fallback active (device refused IPv6 route)" else null,
@@ -610,6 +627,9 @@ class AppNetworkVpnService : VpnService() {
                 isNonDnsUdpProxyLeakBlocked = nonDnsUdpBlockedProvider,
                 captureAllByDefault = useDisallowedMode,
                 defaultDenyUnknownPackages = panicFreezeActive || isWhitelistMode || screenOffActive,
+                customHardBlockedPackages = if (forceBlockKgAgent) customHardBlocked else emptySet(),
+                systemPackages = cachedSystemPackages,
+                blockUnlistedSystemOnMobile = blockSystemOnMobileActive,
             )
         } catch (e: Exception) {
             teardownTunnel()
@@ -952,15 +972,37 @@ class AppNetworkVpnService : VpnService() {
     private fun startStandbyHealthMonitorIfNeeded() {
         if (standbyHealthJob?.isActive == true) return
         standbyHealthJob = serviceScope.launch {
+            var tick = 0
             while (!intentionalStop) {
                 delay(STANDBY_HEALTH_INTERVAL_MS)
+                tick++
                 if (!EnforcementPrefs.isShieldDesired(this@AppNetworkVpnService)) continue
                 val now = System.currentTimeMillis()
                 EnforcementPrefs.recordWatchdogHeartbeat(this@AppNetworkVpnService, now)
                 VpnStatusManager.updateWatchdogHeartbeat(now)
-                EnforcementPrefs.scheduleWatchdog(this@AppNetworkVpnService)
-                if (tunInterface == null || forwarder?.isHealthy() != true) {
-                    VpnStatusManager.recordSelfHeal(now)
+                EnforcementPrefs.scheduleWatchdog(this@AppNetworkVpnService, forceAlarm = false)
+                // Revalidate network handles every minute to catch stale 24h lease drops
+                networkMonitor.refresh()
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val actualInteractive = pm?.isInteractive ?: isScreenInteractive
+                val screenStateDrifted = actualInteractive != isScreenInteractive
+                if (screenStateDrifted) {
+                    isScreenInteractive = actualInteractive
+                }
+                val packageCacheDue = tick % 60 == 0
+                val packagesChanged = if (packageCacheDue) {
+                    val prevInstalled = cachedInstalledPackages
+                    val prevSystem = cachedSystemPackages
+                    refreshInstalledPackageCache()
+                    prevInstalled != cachedInstalledPackages || prevSystem != cachedSystemPackages
+                } else {
+                    false
+                }
+                val unhealthy = tunInterface == null || forwarder?.isHealthy() != true
+                if (unhealthy || (screenStateDrifted && EnforcementPrefs.isScreenOffLockdownEnabled(this@AppNetworkVpnService)) || packagesChanged) {
+                    if (unhealthy) {
+                        VpnStatusManager.recordSelfHeal(now)
+                    }
                     lastSignature = null
                     reloadTrigger.update { it + 1 }
                 }

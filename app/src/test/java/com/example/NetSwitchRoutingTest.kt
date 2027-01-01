@@ -781,6 +781,65 @@ class NetSwitchRoutingTest {
                 enforcePrivacyEngine = false,
             ),
         )
+        assertTrue(
+            VpnStatusManager.shouldUseDisallowedCaptureMode(
+                isWhitelistMode = false,
+                panicFreezeActive = false,
+                screenOffLockdownActive = false,
+                enforceIpBlocklist = false,
+                enforcePrivacyEngine = false,
+                enforceBlockUnlistedSystemOnMobile = true,
+            ),
+        )
+    }
+
+    @Test
+    fun pickStrictestTarget_preventsSharedUidSystemBypass() {
+        val allowedSystem = com.example.vpn.CapturedAppTarget(
+            packageName = "android",
+            appName = "Android System",
+            mode = NetworkMode.AUTO,
+            disposition = CaptureDisposition.FORWARD_DEFAULT,
+            allowLan = true,
+            isHardBlockedKgAgent = false,
+        )
+        val blockedMobileSystem = com.example.vpn.CapturedAppTarget(
+            packageName = "com.android.system.telemetry",
+            appName = "Telemetry",
+            mode = NetworkMode.WIFI_ONLY,
+            disposition = CaptureDisposition.BLOCK_WRONG_NETWORK,
+            allowLan = true,
+            isHardBlockedKgAgent = false,
+        )
+        val offlineSystem = com.example.vpn.CapturedAppTarget(
+            packageName = "com.vendor.daemon",
+            appName = "Daemon",
+            mode = NetworkMode.BLOCKED,
+            disposition = CaptureDisposition.BLOCK_OFFLINE,
+            allowLan = false,
+            isHardBlockedKgAgent = false,
+        )
+        val kgAgent = com.example.vpn.CapturedAppTarget(
+            packageName = "com.samsung.android.kgclient",
+            appName = "KG Agent",
+            mode = NetworkMode.BLOCKED,
+            disposition = CaptureDisposition.BLOCK_OFFLINE,
+            allowLan = false,
+            isHardBlockedKgAgent = true,
+        )
+
+        assertEquals(
+            blockedMobileSystem,
+            VpnStatusManager.pickStrictestTarget(listOf(allowedSystem, blockedMobileSystem)),
+        )
+        assertEquals(
+            offlineSystem,
+            VpnStatusManager.pickStrictestTarget(listOf(allowedSystem, blockedMobileSystem, offlineSystem)),
+        )
+        assertEquals(
+            kgAgent,
+            VpnStatusManager.pickStrictestTarget(listOf(allowedSystem, offlineSystem, kgAgent)),
+        )
     }
 
     @Test

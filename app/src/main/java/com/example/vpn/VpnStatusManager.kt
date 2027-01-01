@@ -182,11 +182,34 @@ object VpnStatusManager {
         screenOffLockdownActive: Boolean,
         enforceIpBlocklist: Boolean,
         enforcePrivacyEngine: Boolean,
+        enforceBlockUnlistedSystemOnMobile: Boolean = false,
     ): Boolean = isWhitelistMode ||
         panicFreezeActive ||
         screenOffLockdownActive ||
         enforceIpBlocklist ||
-        enforcePrivacyEngine
+        enforcePrivacyEngine ||
+        enforceBlockUnlistedSystemOnMobile
+
+    /**
+     * When multiple packages share a single Linux UID (common for Android system UIDs
+     * such as 1000/1001), always enforce the strictest disposition so an allowed package
+     * sharing a UID can never bypass a blocked or hard-blocked package.
+     */
+    fun pickStrictestTarget(candidates: List<CapturedAppTarget>): CapturedAppTarget? {
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) return candidates.first()
+        return candidates.maxByOrNull { target ->
+            val rank = when {
+                target.isHardBlockedKgAgent -> 100
+                target.disposition == CaptureDisposition.BLOCK_OFFLINE -> 80
+                target.disposition == CaptureDisposition.BLOCK_WRONG_NETWORK -> 60
+                target.disposition == CaptureDisposition.FORWARD_CELLULAR -> 40
+                target.disposition == CaptureDisposition.BLOCK_LAN_ONLY -> 20
+                else -> 0
+            }
+            rank + if (!target.allowLan) 5 else 0
+        }
+    }
 
     fun computeCapturedTargets(
         rules: List<AppRuleEntity>,

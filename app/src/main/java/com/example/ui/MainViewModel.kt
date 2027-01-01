@@ -428,6 +428,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             rulesRepository.purgeSuppressedBlockedEvents()
         }
+        if (EnforcementPrefs.isShieldDesired(application)) {
+            EnforcementPrefs.ensureVpnRunningIfDesired(application)
+        }
         refreshInstalledApps()
     }
 

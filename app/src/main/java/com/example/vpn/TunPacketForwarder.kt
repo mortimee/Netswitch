@@ -64,7 +64,11 @@ class TunPacketForwarder(
     private val isNonDnsUdpProxyLeakBlocked: () -> Boolean = { false },
     private val captureAllByDefault: Boolean = false,
     private val defaultDenyUnknownPackages: Boolean = false,
+    private val customHardBlockedPackages: Set<String> = emptySet(),
+    private val systemPackages: Set<String> = emptySet(),
+    private val blockUnlistedSystemOnMobile: Boolean = false,
 ) {
+    private val normalizedCustomHardBlocked = KgAgentBlocker.normalizeCustomPackages(customHardBlockedPackages)
     private val running = AtomicBoolean(true)
     private val connectivityManager =
         vpnService.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -975,6 +979,11 @@ class TunPacketForwarder(
                                         payloadLength = bytesRead,
                                     )
                                     writeToTun(tunOut, resp)
+                                } else if (bytesRead < 0) {
+                                    // Close errored UDP channels immediately to prevent selector busy-spinning
+                                    udpSessions.remove(attachment.key)
+                                    runCatching { key.cancel() }
+                                    runCatching { attachment.channel.close() }
                                 }
                             }
                         }
@@ -1031,6 +1040,7 @@ class TunPacketForwarder(
                                         writeToTun(tunOut, resp)
                                     }
                                 } else if (bytesRead < 0) {
+                                    attachment.closed = true
                                     val fin = IpPacketParser.buildTcpPacket(
                                         srcIp = attachment.dstIpBytes,
                                         dstIp = attachment.srcIp,
@@ -1042,6 +1052,7 @@ class TunPacketForwarder(
                                     )
                                     writeToTun(tunOut, fin)
                                     tcpSessions.remove(attachment.key)
+                                    runCatching { key.cancel() }
                                     runCatching { attachment.channel.close() }
                                 }
                             }
@@ -1085,8 +1096,11 @@ class TunPacketForwarder(
             expired
         }
         tcpSessions.entries.removeIf { (_, s) ->
-            val expired = nowMs - s.lastActiveMs > 120_000L
-            if (expired) runCatching { s.channel.close() }
+            val expired = s.closed || (nowMs - s.lastActiveMs > 120_000L)
+            if (expired) {
+                s.closed = true
+                runCatching { s.channel.close() }
+            }
             expired
         }
         proxiedTcpSessions.entries.removeIf { (_, s) ->
@@ -1113,7 +1127,7 @@ class TunPacketForwarder(
 
     private fun resolveAppTarget(packet: IpPacketParser.ParsedIpPacket): CapturedAppTarget? {
         if (capturedTargets.isEmpty()) return null
-        if (capturedTargets.size == 1) return capturedTargets.first()
+        if (!captureAllByDefault && capturedTargets.size == 1) return capturedTargets.first()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cm = connectivityManager
@@ -1131,22 +1145,50 @@ class TunPacketForwarder(
 
             if (uid != Process.INVALID_UID) {
                 val pkgs = runCatching { packageManager.getPackagesForUid(uid) }.getOrNull()
-                if (pkgs != null) {
-                    for (pkg in pkgs) {
-                        targetsByPackage[pkg]?.let { return it }
-                    }
-                    // Whole-device disallowed mode caught a newly installed or hidden package
-                    if (captureAllByDefault && pkgs.isNotEmpty()) {
-                        val pkg = pkgs.first()
-                        val isHardBlocked = KgAgentBlocker.isKgAgentPackage(pkg)
-                        if (isHardBlocked || defaultDenyUnknownPackages) {
+                if (pkgs != null && pkgs.isNotEmpty()) {
+                    // Always evaluate EVERY package sharing this UID and apply the strictest rule
+                    val matches = pkgs.mapNotNull { targetsByPackage[it] }
+                    VpnStatusManager.pickStrictestTarget(matches)?.let { return it }
+
+                    // Whole-device disallowed mode caught a newly installed, hidden, or shared-UID package
+                    if (captureAllByDefault) {
+                        val hardBlockedPkg = pkgs.firstOrNull { pkg ->
+                            KgAgentBlocker.isHardBlocked(pkg, "", normalizedCustomHardBlocked)
+                        }
+                        if (hardBlockedPkg != null) {
                             return CapturedAppTarget(
-                                packageName = pkg,
-                                appName = if (isHardBlocked) KgAgentBlocker.displayNameFor(pkg) else pkg,
+                                packageName = hardBlockedPkg,
+                                appName = if (KgAgentBlocker.isKgAgentPackage(hardBlockedPkg)) {
+                                    KgAgentBlocker.displayNameFor(hardBlockedPkg)
+                                } else {
+                                    hardBlockedPkg
+                                },
                                 mode = NetworkMode.BLOCKED,
                                 disposition = CaptureDisposition.BLOCK_OFFLINE,
                                 allowLan = false,
-                                isHardBlockedKgAgent = isHardBlocked,
+                                isHardBlockedKgAgent = true,
+                            )
+                        }
+                        val pkg = pkgs.first()
+                        if (defaultDenyUnknownPackages) {
+                            return CapturedAppTarget(
+                                packageName = pkg,
+                                appName = pkg,
+                                mode = NetworkMode.BLOCKED,
+                                disposition = CaptureDisposition.BLOCK_OFFLINE,
+                                allowLan = false,
+                                isHardBlockedKgAgent = false,
+                            )
+                        }
+                        val isSystemUid = uid < Process.FIRST_APPLICATION_UID ||
+                            pkgs.any { it in systemPackages }
+                        if (blockUnlistedSystemOnMobile && isSystemUid) {
+                            return CapturedAppTarget(
+                                packageName = pkg,
+                                appName = pkg,
+                                mode = NetworkMode.WIFI_ONLY,
+                                disposition = CaptureDisposition.BLOCK_WRONG_NETWORK,
+                                allowLan = true,
                             )
                         }
                         return CapturedAppTarget(
@@ -1157,6 +1199,21 @@ class TunPacketForwarder(
                             allowLan = true,
                         )
                     }
+                } else if (captureAllByDefault && uid < Process.FIRST_APPLICATION_UID &&
+                    (defaultDenyUnknownPackages || blockUnlistedSystemOnMobile)
+                ) {
+                    // Kernel/system daemon UID without a package listing must fail closed when blocking system apps
+                    return CapturedAppTarget(
+                        packageName = "android.uid.$uid",
+                        appName = "System UID $uid",
+                        mode = if (defaultDenyUnknownPackages) NetworkMode.BLOCKED else NetworkMode.WIFI_ONLY,
+                        disposition = if (defaultDenyUnknownPackages) {
+                            CaptureDisposition.BLOCK_OFFLINE
+                        } else {
+                            CaptureDisposition.BLOCK_WRONG_NETWORK
+                        },
+                        allowLan = !defaultDenyUnknownPackages,
+                    )
                 }
             }
         }

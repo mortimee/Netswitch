@@ -268,15 +268,23 @@ object EnforcementPrefs {
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
+    private const val WATCHDOG_ALARM_MIN_RESCHEDULE_MS = 5 * 60 * 1000L
+    @Volatile
+    private var lastAlarmScheduledElapsedMs = 0L
+
     /**
      * Schedules both a Doze-resilient chained AlarmManager wakeup and a persisted
-     * JobScheduler periodic job so the firewall stays on standby across 17+ hours
-     * of deep Doze and process reclamation.
+     * JobScheduler periodic job so the firewall stays on standby across 24+ hours
+     * of deep Doze and process reclamation without thrashing system timers.
      */
-    fun scheduleWatchdog(context: Context) {
+    fun scheduleWatchdog(context: Context, forceAlarm: Boolean = false) {
         val appContext = context.applicationContext
-        scheduleAlarmWatchdog(appContext, WATCHDOG_INTERVAL_MS, WATCHDOG_REQUEST_CODE)
-        scheduleJobWatchdog(appContext)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (forceAlarm || lastAlarmScheduledElapsedMs == 0L || nowElapsed - lastAlarmScheduledElapsedMs >= WATCHDOG_ALARM_MIN_RESCHEDULE_MS) {
+            scheduleAlarmWatchdog(appContext, WATCHDOG_INTERVAL_MS, WATCHDOG_REQUEST_CODE)
+            lastAlarmScheduledElapsedMs = nowElapsed
+        }
+        scheduleJobWatchdogIfMissing(appContext)
     }
 
     private fun scheduleAlarmWatchdog(context: Context, delayMs: Long, requestCode: Int) {
@@ -292,9 +300,12 @@ object EnforcementPrefs {
         }
     }
 
-    private fun scheduleJobWatchdog(context: Context) {
+    private fun scheduleJobWatchdogIfMissing(context: Context) {
         val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
         runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && js.getPendingJob(WATCHDOG_JOB_ID) != null) {
+                return
+            }
             val component = ComponentName(context, VpnWatchdogJobService::class.java)
             val job = JobInfo.Builder(WATCHDOG_JOB_ID, component)
                 .setPeriodic(WATCHDOG_INTERVAL_MS)
@@ -311,6 +322,7 @@ object EnforcementPrefs {
 
     fun cancelWatchdog(context: Context) {
         val appContext = context.applicationContext
+        lastAlarmScheduledElapsedMs = 0L
         val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         if (am != null) {
             runCatching { am.cancel(buildWatchdogPendingIntent(appContext, WATCHDOG_REQUEST_CODE)) }

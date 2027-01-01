@@ -177,6 +177,43 @@ class NetworkMonitor(context: Context) {
         runCatching { cm.unregisterNetworkCallback(defaultCallback) }
     }
 
+    /**
+     * Revalidates cached Wi-Fi and cellular network handles against ConnectivityManager
+     * so dropped callbacks during 24h DHCP/carrier lease renewals cannot leave stale state.
+     */
+    fun refresh() {
+        val cm = connectivityManager ?: return
+        val current = _state.value
+        val wifiHandle = current.wifiNetworkHandle
+        val wifiStillValid = if (wifiHandle != null) {
+            val caps = runCatching { cm.getNetworkCapabilities(wifiHandle) }.getOrNull()
+            caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } else {
+            false
+        }
+        val cellHandle = current.cellularNetworkHandle
+        val cellStillValid = if (cellHandle != null) {
+            val caps = runCatching { cm.getNetworkCapabilities(cellHandle) }.getOrNull()
+            caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        } else {
+            false
+        }
+        if ((wifiHandle != null && !wifiStillValid) || (cellHandle != null && !cellStillValid)) {
+            _state.update {
+                it.copy(
+                    wifiNetworkHandle = if (wifiStillValid) it.wifiNetworkHandle else null,
+                    wifiConnected = if (wifiStillValid) it.wifiConnected else false,
+                    wifiLabel = if (wifiStillValid) it.wifiLabel else "Disconnected",
+                    wifiLinkSpeedMbps = if (wifiStillValid) it.wifiLinkSpeedMbps else 0,
+                    cellularNetworkHandle = if (cellStillValid) it.cellularNetworkHandle else null,
+                    mobileConnected = if (cellStillValid) it.mobileConnected else false,
+                    mobileLabel = if (cellStillValid) it.mobileLabel else "Disconnected",
+                )
+            }
+        }
+        refreshDefaultState()
+    }
+
     private fun updateWifiHandle(network: Network, caps: NetworkCapabilities? = null) {
         val resolvedCaps = caps ?: runCatching { connectivityManager?.getNetworkCapabilities(network) }.getOrNull()
         val linkSpeed = resolveWifiSpeed(resolvedCaps)
